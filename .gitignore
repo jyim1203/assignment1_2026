@@ -1,0 +1,19 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+
+# Large course data files (keep the repo small)
+tasks_1_2_train.csv
+tasks_3_4_train.csv
+task_5_train.csv
+task_6_train.csv
+
+# Archived/duplicate submission artifacts
+HW3 Submission/
+HW3 Submission.zip
+
+# OS/editor files
+.DS_Store
+Thumbs.db

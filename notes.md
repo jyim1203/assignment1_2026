@@ -1,0 +1,355 @@
+# Assignment 1 - experiment notes (tasks 1-6)
+
+Purpose: record what has been tried so we don't re-run dead ends. Update after each experiment.
+
+## Setup
+
+- Venv: `.venv` (Python 3.11), kernel `Python (CSE158 A1)` / `cse158-a1`.
+- Notebook: `assignment1.ipynb`. Predictions go to `predictions/task_N_predictions.csv`.
+- Baseline outputs (from `baselines.ipynb`) are backed up in `baseline_predictions/`; the repo
+  root holds the submission copies of our current predictions.
+- Validation seed is `SEED = 67` in the notebook (an earlier draft used 158). All numbers below use 67.
+
+## Data / validation facts
+
+- Task 1 train: 1.86M rows, 30.9k users, 51.0k items, mean rating 4.008 (sd 1.09).
+- Task 3 train: 1.43M rows, 38.2k users, 17.2k items, mean rating 3.834 (sd 1.13).
+- Test pairs are disjoint from train; every test user and item appears in train.
+- Task 3: 94.7% of test timestamps fall inside the user's train time range -> random holdout is valid, not a future-prediction task.
+- No duplicate (user, item) rows in either file.
+- Validation: random 10% holdout, same rows for every experiment.
+- Task 1 val = 186,775 rows, task 3 val = 143,390 rows.
+
+## Results so far (validation RMSE; leaderboard row is MSE)
+
+| Model | Task 1 | Task 3 |
+|---|---|---|
+| Global mean | 1.0889 | 1.1323 |
+| Bias `mu + b_u + b_i` (tuned) | 0.8713 | 0.9569 |
+| surprise SVD (best config) | 0.8762 | 0.9593 |
+| Residual MF (bias + factorized residual) | 0.8714 | - |
+| Bias + item-item kNN (single feature) | 0.8601 | - |
+| **Bias + kNN features + distribution -> XGBoost** | **0.8507** | - |
+| Bias + XGBoost residual, time-aware | - | **0.9456** |
+| Leaderboard baseline (MSE) | 0.7429 | 0.9820 public / 0.9582 private |
+
+Best bias config both tasks: `lam_u=2, lam_i=5`, 4 ALS iterations. A finer grid found
+`lam_u=1, lam_i=5` at 0.8710 (task 1), but the difference is below noise.
+Best SVD: task 1 = 16 factors / 30 epochs / lr 0.005 / reg 0.05; task 3 = 64 factors / reg 0.10.
+
+## What worked: task 1 item-item kNN (0.8713 -> 0.8601)
+
+Residual MF says there is no low-rank signal left, but the residuals are locally
+correlated across items. The winning model:
+
+1. Fit the tuned bias model and subtract its prediction from every training rating.
+2. Build a binary user x item matrix; `implicit.nearest_neighbours.all_pairs_knn(B, K=100)`
+   keeps the top-100 cosine neighbours per item (B is users x items; the output is item x item).
+3. For a query `(u, i)`, estimate the residual as
+   `sum_j sim(i,j) * resid(u,j) / (sum_j |sim(i,j)| + lam)`, over the user's rated neighbours.
+4. Predict `clip(bias(u,i) + w * estimate, 0, 5)`.
+
+Chosen values: `K=100`, `lam=50`, `w=0.6`. Validation 0.8601 vs 0.8713 for the bias
+(0.8598 with the finer `lam_u=1` bias). Confirmed on two other random splits:
+0.8715 -> 0.8597 (seed 1234) and 0.8741 -> 0.8638 (seed 999), so the ~0.011 gain is stable.
+
+Ablations: binary cosine similarity beats residual cosine (0.8622), rating-weighted
+cosine (0.8610) and activity/IDF weighting (0.8673). User-user kNN alone is weak
+(0.8699) and adding it to item-item only moves 0.8598 -> 0.8592, i.e. noise.
+
+## What worked: task 1 feature stack (0.8601 -> 0.8507 RMSE)
+
+The fixed kNN blend left signal on the table. I built a 27-column feature matrix and trained
+XGBoost with squared error:
+
+- user/item distribution features: mean, std, log count, fraction of ratings <=1, and the six
+  rating-class proportions; leave-one-out for training rows;
+- bias prediction;
+- kNN residual estimate and support: sum |sim|, number of rated neighbours, max/mean similarity,
+  and `bias + 0.6 * estimate`.
+
+Bias and kNN features are cross-fitted over five folds for every training row; validation/test
+features use the full fit. Best config: depth 6, 500 trees, lr 0.03, `min_child_weight=200`,
+`subsample=0.8`, `colsample_bytree=0.8`, `reg_lambda=5`. Validation MSE 0.7236 (RMSE 0.8507),
+versus 0.7398 for the fixed blend; seed 1234 confirms it at 0.7242 MSE (RMSE 0.8510). The
+largest win is on rare low ratings: true 0/1 rows are 3.4% of validation but carry a large share
+of squared error, and the distribution features let the booster predict more of them.
+
+## What worked: task 3 time-aware XGBoost (0.9569 -> 0.9456)
+
+Trees do not help task 1, but they do help task 3 because the timestamp carries information the
+static bias model cannot see. The recipe that works:
+
+1. Fit the tuned bias model; compute **cross-fitted** (5-fold) bias predictions for every fit row.
+2. Build features from fit history only:
+   - static: user/item smoothed mean, counts, std, `user_mean - item_mean`;
+   - relative time: `t - user_mean_t`, `t - user_min_t`, `user_max_t - t`, user timestamp std, year;
+   - point-in-time user and item history (strictly before / strictly after `t`): count, mean, std,
+     mean-after minus mean-before (drift), last rating, days since last rating, fraction of history,
+     counts in the last 7 / 30 days;
+   - global rating trend: mean of all fit ratings before `t`.
+3. Train XGBoost on `rating - oof_bias`; at prediction time add the full-fit bias prediction.
+4. Best config: depth 4, 200 trees, lr 0.05, `min_child_weight=200`, `subsample=0.8`,
+   `colsample_bytree=0.8`, `reg_lambda=5`. Deeper / longer overfits.
+5. Blending the boosted prediction back with the bias model does not help (w=0.9-1.0 are tied).
+
+Ablation: without the time / as-of features the same booster scores ~0.9565, i.e. the gain comes
+from the point-in-time features, not from the trees themselves.
+
+## Task 2: interaction prediction (validation accuracy)
+
+The key was getting the validation construction right. The real test pairs have a mean item
+count of ~205 in **both** columns, which equals the size-biased item mean
+(`sum n_i^2 / sum n_i = 208.7`), not the uniform mean (36.5). So the test negative is sampled
+**proportional to item popularity**. The original uniform-negative split was far too easy and
+made popularity look useful.
+
+Rebuilt `interaction_split` (and `next_item_pairs` for task 5) to sample unseen negatives
+proportional to their training count. Sanity check: the baseline BPR (5 factors, 100 epochs)
+scores **0.876** on this split, matching the public/private baseline 0.8716/0.8736.
+
+| Model | Validation accuracy |
+|---|---|
+| Popularity | 0.499 |
+| Item-item cosine kNN | 0.794 |
+| BPR 5 factors (baseline recipe) | 0.876 |
+| BPR 32 factors | 0.918 |
+| BPR 128 factors | 0.930 |
+| BPR 256 factors, 300 epochs | 0.932 |
+| BPR 384 factors, 300 epochs | 0.933 |
+| **3-seed ensemble, 384 factors** | **0.935** |
+
+Blends with popularity or item-item similarity hurt monotonically (0.932 -> 0.915 at
+`w_ii=0.5`), so the final model is pure BPR. Recipe: `BayesianPersonalizedRanking(factors=384,
+iterations=300, learning_rate=0.05, regularization=0.01)`, average the standardised
+`score(item1) - score(item2)` over seeds 67/158/999, pick the higher side. Refit on all rows.
+
+ALS is weak (0.896 on the uniform split, already behind BPR). Task 4's test is built the same
+way (mean item count ~945 vs size-biased 952), and task 5's too (mean ~655 vs size-biased 576),
+so the shared split change applies to both.
+
+## Task 2 dead ends (do not repeat)
+
+- Popularity: 0.499 on the realistic split (was 0.757 on the old uniform split).
+- Item-item cosine kNN from the user's history: 0.794.
+- ALS (64/128 factors): 0.896 on the uniform split, clearly behind BPR.
+- Blending BPR with popularity / item-item: hurts at every weight tried.
+- BPR with lower regularization (0.003/0.001) or higher learning rate (0.1): worse.
+- BPR factors beyond 384 / epochs beyond 300: flat (0.932-0.933).
+
+## Task 4: interaction prediction with timestamp (validation accuracy)
+
+The baseline is literally "BPR, just ignore the timestamp". The test timestamp is the held-out
+interaction time: 94.7% fall inside the user's train range (2.5% before the first interaction,
+2.8% after the last). The negatives are popularity-weighted (mean item count ~945 vs
+size-biased 952; 95% of pairs have both items unseen). So the timestamp is real signal.
+
+| Model | Validation accuracy |
+|---|---|
+| Popularity | 0.520 |
+| BPR 5 factors (baseline recipe) | 0.811 |
+| BPR 384 factors, 300 epochs | 0.8817 |
+| BPR + local-popularity blend | 0.893 |
+| **Time-aware pairwise ranker** | **0.9214** |
+
+The baseline BPR scores 0.811 on this split vs the leaderboard 0.8036/0.8007, so the split is
+well calibrated.
+
+Features (computed from a history frame, per candidate item at time `t`):
+
+- BPR user-item affinity (384 factors);
+- global log count;
+- local popularity: +/-45d count, exponential kernel `tau=7d`, normalised +/-30d log-ratio
+  (`log1p(local) - log1p(global * window_share)`);
+- item age at `t` (`t - first_ts`) and `last_ts - t`;
+- gap to the nearest item interaction before / after `t`;
+- item mean / std rating.
+
+Training set: five disjoint 2% folds of `fit4`. For each fold the other 98% is the history;
+the fold's interactions are positives, each paired with a popularity-weighted unseen item.
+BPR is refit on each history (5 models). The ranker is a logistic regression
+(`fit_intercept=False`, `C=1.0`, scale-only standardisation) on positive-minus-negative
+feature differences, trained with both orientations. At prediction time the BPR feature is the
+average of the five fold models, matching the training distribution. Validation **0.9214**.
+
+Time-local popularity alone: +/-45d 0.7425, exponential `tau=7d` 0.7521, normalised +/-30d
+log-ratio 0.7523. Item-item CF with a time kernel: 0.616 (all history) -> 0.740 (`tau=7d`), but
+it adds nothing on top of BPR (ablation 0.8941 -> 0.8942). XGBoost on the ranker features is
+slightly worse than logistic regression (0.915 vs 0.919 in 2-fold CV).
+
+Task 4 gotchas:
+
+- The test negatives are popularity-weighted, so global popularity alone is ~0.52. Do not use
+  the old uniform-negative split for task 4.
+- The BPR feature at prediction time must come from models trained on the same history size as
+  the training features (the five 98% fold models), not a single 100% model, or the standardised
+  feature scale shifts.
+- The timestamp is not a future cutoff: using the user's interactions after `t` is legitimate
+  (the task is a random holdout, not forecasting).
+
+## Task 5: next-item interaction (validation accuracy)
+
+The test is one row per user: the positive is a held-out future interaction (99.3% of test pairs
+have both items unseen in the user's history, and only 0.03% match the last training item), and
+the negative is popularity-weighted. Validation therefore holds out each user's last interaction
+and pairs it with a popularity-weighted unseen item, using the remaining history as the prefix.
+
+| Model | Validation accuracy |
+|---|---|
+| Popularity | 0.5245 |
+| Markov-1 (first-order transitions) | 0.6135 (30.5% coverage) |
+| Item-item CF, last item | 0.6165 |
+| Item-item CF, last 20 items, decay 0.5 | 0.7368 |
+| BPR 5 factors (baseline recipe) | 0.8320 |
+| BPR 128 factors, 200 epochs | 0.8760 |
+| BPR 384 factors, 300 epochs | 0.8779 |
+| BPR 128/200, 3-seed ensemble | 0.8798 |
+| Recent-20 BPR 128/200, 3-seed ensemble | 0.8509 |
+| **Full BPR + 0.3 * recent-20 + 2.0 * Markov-1** | **0.8850** |
+
+The winning blend uses the 3-seed full-history BPR (128 factors, 200 epochs) as the main score,
+adds a 3-seed BPR trained only on each user's last 20 interactions (short-term intent), and a
+first-order Markov term. The Markov weight is large (2.0) but a transition exists for only 30.5%
+of rows; accuracy is flat for weights 1.5-3.0, so the exact value is not critical. Popularity and
+item-item features add nothing on top of BPR.
+
+Dead ends: second-order Markov (0.5208, 4.3% coverage); conditional "use Markov when a transition
+exists" (0.8642, worse than BPR because BPR is stronger even on covered rows, 0.9137 vs 0.8731);
+recent-20 BPR alone (0.8509); popularity as a blend term (hurts); item-item last-20 on top of the
+blend (+0.0003, noise). A single 384/300 BPR blended with the same recent/Markov parts scores
+0.8834, below the 128/200 3-seed ensemble, so the ensemble is the better use of compute.
+
+## Task 6: time-delta prediction (validation MAE)
+
+The test is one row per user and asks for the gap from the last training interaction to the next
+one. Validation holds out each user's last interaction and predicts the gap from the previous
+interaction to it, which is the same one-step-ahead setup. Deltas are extremely heavy-tailed:
+all-gap median 1.04M, all-gap mean 5.86M, validation-target median 4.24M, mean 11.83M, std 21.95M.
+The boundary gap is much larger than a typical gap, so the all-history per-user median is biased
+low.
+
+| Predictor | Validation MAE |
+|---|---|
+| Global median | 11,068,576 |
+| Global mean | 10,474,065 |
+| Median of each user's last gap (global constant) | 10,368,258 |
+| All-history per-user median (baseline recipe) | 12,052,136 |
+| All-history per-user mean | 14,430,251 |
+| Per-user last gap | 13,835,649 |
+| Shrink last-10 median to global mean, k=20 (no item) | 10,012,494 |
+| Shrunk recent-gap + item-before median, weight 0.10 | 9,988,739 |
+| **Final: item-timeline features + MAE GBDT** | **7,055,194 (5-fold CV)** |
+
+Final recipe:
+
+1. `base` = mean of all consecutive gaps in the history.
+2. `user_stat` = median of the user's last up to 10 gaps.
+3. `n` = number of gaps; shrink `(n * user_stat + 20 * base) / (n + 20)`. Low-activity users
+   borrow strength from the global mean; users with long histories keep their own recent median.
+4. `item_stat` = median gap before interactions with the target item (population-level timing;
+   the test item is new to the user). Fall back to the median of users' last gaps. Add
+   `0.10 * (item_stat - base)`.
+5. Clip the final prediction at 0; a time delta cannot be negative. This changed validation
+   MAE from 9,988,990 to 9,988,739 and removed 104 negative validation predictions.
+
+Dead ends / notes:
+
+- Shrinking toward the global median (best k=10) gave 10.32M; the global mean is a better base.
+- User mean, last gap, and higher per-user quantiles are all worse than the recent median.
+- Time-window medians (1/2/5 years) and item "after" gaps gave no material gain.
+- A 0.4 quantile of the last 10 gaps scored 9,976,239 (only 0.13% better); the median was kept
+  for robustness because the test target may be shifted upward.
+- An oracle linear fit on raw user features was worse (12.06M): the global constant dominates.
+- Metric check: per-user median validation RMSE is 28.24M and global-mean RMSE is 22.75M, both
+  above the baseline value 13.56M, so the leaderboard number is almost certainly MAE, not RMSE.
+
+## What worked: task 6 item-timeline GBDT (9,988,739 -> 7,055,194)
+
+The item timeline is the missing signal. For each target item, relative to the user's last
+known timestamp `t_last`:
+
+- fraction of item interactions after `t_last`;
+- counts in 30/90/365-day windows after `t_last`;
+- item age, first/last/median event offsets;
+- quantiles / mean / max of item-event gaps after `t_last`;
+- item activity before `t_last`, mean item gap.
+
+User gap/activity features: median/mean of last 1/3/10 gaps, all-gap stats, history span,
+time to end of known history, 30/90-day activity. The existing shrunk recent-gap prediction is
+also a feature.
+
+Target = `log1p(delta)`, XGBoost `reg:absoluteerror`, 5-fold CV. Best config: depth 5, 700 trees,
+lr 0.02. CV MAE 7,055,194 (KFold seeds 67/1234/999: 7.055M / 7.061M / 7.059M). Dropping all
+item-timeline features raises CV MAE to 9,349,574, so the gain is item timing. Validation item
+timelines use `hist6` only; test uses `TRAIN[6]`.
+
+Dead ends:
+- End-of-data bound `T_end - t_last`: median 34.3B vs target median 4.24M; never binds.
+- First item event after `t_last`: correlation 0.061, weak.
+- Oracle constant validation median: 10,356,851 MAE; the current model already beats it.
+
+## Tried and did NOT work (do not repeat)
+
+- **surprise SVD does not beat the tuned bias model.** All configs land at 0.876-0.878 (task 1) and
+  0.959-0.962 (task 3). The factors add nothing beyond user/item biases on this data.
+- **Longer SVD training makes it worse** (task 1): 100 epochs gave 0.9642 (16f, reg 0.02),
+  0.9186 (16f, reg 0.05), 0.9147 (32f), 0.9032 (64f); 200 epochs gave 0.9310. Best is still 30 epochs.
+  It is overfitting, not underfitting.
+- **More factors does not help**: 32 and 64 factors were flat or slightly worse than 16 at 30 epochs.
+- **Higher learning rate hurts**: lr 0.01 gave 0.9319 (32f, 100 epochs) vs 0.9147 at lr 0.005.
+- **Lower bias shrinkage is flat**: extending `lam_u` below 2 (0.5, 1, 0) moved RMSE by <= 0.001.
+  The optimum is a plateau, not a sharp point.
+- **More ALS iterations slightly overfit**: 5 iterations gave 0.8728 / 0.9590 vs 0.8713 / 0.9569 at 4.
+  The notebook refits with 4 iterations to stay consistent with selection.
+- **XGBoost without kNN/distribution features does not help task 1** (same split, bias = 0.8713):
+  - boost the bias residual with static + leave-one-out features: 0.8717;
+  - XGBoost on LOO target-encoded features only: 0.9055;
+  - raw `user` / `item` IDs as categorical features: 0.9305 (more trees/depth still improving but
+    already far behind, and it overfits high-cardinality IDs).
+  The additive bias model already captures the signal when the tree only sees static IDs.
+  With kNN support features plus rating-distribution features, XGBoost does win: 0.7236 MSE
+  (0.8507 RMSE) in Task 1.
+- **Residual MF does not beat the bias**: fit biases, then `SVD(biased=False)` on the residuals.
+  Best 0.8714 (16 factors, 30 epochs, reg 0.1); lower regularization overfits (0.8790 at reg 0.02),
+  more epochs overfit (0.8889 at 60). Blending it with the bias is flat (0.8709 at w=0.2).
+- **User-user kNN is weak**: 0.8699 alone; combined with item-item it changes 0.8598 -> 0.8592,
+  which is inside noise. Not worth the extra code.
+- **Other item-item similarities lose to binary cosine**: residual cosine 0.8622,
+  rating-weighted 0.8610, IDF-weighted 0.8673.
+- **Blending XGBoost with the bias model on task 3** is flat (0.9456 at w=0.9 and w=1.0).
+
+## Not tried yet (open ideas)
+
+1. Stacking on out-of-fold predictions (ridge or NNLS over bias, residual MF, item-item kNN).
+   The kNN model is already additive on top of the bias, so gains here are likely small.
+2. Task 3: feed SVD factors / predictions into the XGBoost feature set (needs cross-fitted SVD to
+   avoid leakage). The time features already deliver ~0.011 RMSE.
+3. Per-user scaling (`alpha_u`) on top of additive biases.
+4. Ordinal/multiclass model over ratings 0-5, predict the expectation.
+5. Significance-weighted item-item similarity (`sim * n_ij / (n_ij + beta)`) instead of plain
+   cosine; worth one test if task 1 is revisited.
+
+## Metric ambiguity
+
+The baseline code prints MSE (`sse / n`) under the label "Error". The leaderboard value 0.7429 for
+task 1 is consistent with MSE (RMSE ~0.862); read as RMSE it would imply a model far stronger than
+anything tried so far. Until confirmed, report both MSE and RMSE.
+
+- Task 3 beats the baseline under either reading.
+- Task 1 is behind the leaderboard baseline by 0.016 MSE (~0.009 RMSE) if MSE, but better than the
+  runnable baseline's own 0.7862 MSE on its internal split.
+- Task 6 baseline 13,563,799 is far below the validation RMSEs (28.24M for the per-user median,
+  22.75M for the global mean), so task 6 is MAE, not RMSE.
+
+## Gotchas
+
+- `surprise` accepts the raw string user/item IDs; `implicit` needs them remapped to contiguous
+  integer indices (0..n-1), which matters for tasks 2/4/5.
+- When building item pairs, never share one numpy array between `item1` and `which`: a `.loc` swap
+  silently rewrites the labels. Build separate arrays.
+- Notebook is ASCII-only on purpose (previous encoding round-trip corrupted em dashes).
+- XGBoost 3.2: `predict(base_margin=...)` is ignored by the sklearn wrapper. Train on residuals and
+  add the margin manually (`margin + model.predict(X)`), or the predictions collapse to ~0.
+- For as-of features use strict bounds (`searchsorted(..., side="left")` for "before",
+  `side="right"` for "after") so a row's own rating is never in its own feature. This also makes the
+  same code correct for both training and held-out rows, with no leakage.
