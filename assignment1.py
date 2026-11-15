@@ -1268,16 +1268,24 @@ check_output(3)
 # * bidirectional Markov features from up to five items before and after `t`: backward
 #   transition count/probability, forward candidate-to-next transition count/probability,
 #   bidirectional sums, reverse transition, and candidate out-degree. The timestamp is a random
-#   holdout, so interactions after `t` are legitimate context.
+#   holdout, so interactions after `t` are legitimate context;
+# * time-decayed versions of the backward/forward transition counts with 30/90/365-day kernels,
+#   so items closer to `t` contribute more;
+# * a small bidirectional BERT4Rec signal: item, position, and target-gap embeddings, two
+#   transformer layers at 128 dimensions, trained for 50 epochs with random-window masked-item
+#   prediction. BERT alone is weaker than BPR (about 0.874), but it is complementary. The final
+#   decision score is `z(ranker) + 0.2 * z(BERT)`; the weight was selected on seed 67 and
+#   confirmed on seed 1234.
 # 
 # The ranker is trained on pairs generated from five disjoint 2% folds: for each fold the other
 # 98% is the history, the fold's interactions are positives, and each positive is paired with a
 # popularity-weighted unseen item. A logistic regression on the positive-minus-negative feature
 # differences learns the weights. At prediction time the BPR feature is the average of the five
-# fold models.
+# fold models. The validation BERT model is trained on the 98% fit history; the test BERT model
+# is trained on the full training file.
 # 
-# Validation accuracy: **0.9274** (time-blind 384-factor BPR: 0.8818). The final model is
-# written to `predictions/task_4_predictions.csv`.
+# Validation accuracy: **0.9309** (time-aware ranker 0.9275, time-blind 384-factor BPR 0.8817).
+# The final model is written to `predictions/task_4_predictions.csv`.
 # 
 
 # In[11]:
@@ -1292,6 +1300,10 @@ print(f"train {len(D):,} rows | test {len(T):,} rows")
 # In[12]:
 
 
+import math
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
 # --- Task 4: time-aware pairwise ranker on top of BPR ----------------------
 from collections import Counter
 
@@ -1534,6 +1546,186 @@ def markov_decay_diff(pos_items, neg_items, users, ts, seq, pair, out):
     return out_arr
 
 
+
+# --- Task 4: small bidirectional BERT4Rec for extra sequence evidence ------
+BERT_LEN = 50
+BERT_DIM = 128
+BERT_EPOCHS = 50
+BERT_BLEND = 0.2
+BERT_DAY = 86400.0
+BERT_DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+
+class BERT4Rec(nn.Module):
+    def __init__(self, n_items, max_len=BERT_LEN, d=BERT_DIM, heads=4, layers=2, drop=0.2):
+        super().__init__()
+        self.n_items = n_items
+        self.item = nn.Embedding(n_items + 2, d, padding_idx=n_items + 1)
+        self.pos = nn.Embedding(max_len, d)
+        self.time = nn.Sequential(nn.Linear(4, d), nn.GELU(), nn.Linear(d, d))
+        enc = nn.TransformerEncoderLayer(
+            d_model=d, nhead=heads, dim_feedforward=4 * d, dropout=drop,
+            activation="gelu", batch_first=True, norm_first=True)
+        self.enc = nn.TransformerEncoder(enc, num_layers=layers, enable_nested_tensor=False)
+        self.out = nn.Linear(d, n_items)
+        nn.init.normal_(self.item.weight, std=0.02)
+        nn.init.normal_(self.pos.weight, std=0.02)
+
+    def forward(self, ids, tfeat, pad_mask):
+        b, length = ids.shape
+        pos = torch.arange(length, device=ids.device).unsqueeze(0).expand(b, length)
+        x = self.item(ids) + self.pos(pos) + self.time(tfeat)
+        return self.enc(x, src_key_padding_mask=pad_mask)
+
+
+def fit_bert4(history, seed=SEED, epochs=BERT_EPOCHS):
+    """Random-window masked-item training on a history frame."""
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+    users = history["user"].unique()
+    items = history["item"].unique()
+    u_idx = {u: k for k, u in enumerate(users)}
+    i_idx = {it: k for k, it in enumerate(items)}
+    n_u, n_i = len(users), len(items)
+    hs = history.sort_values(["user", "timestamp"])
+    seq_items = [None] * n_u
+    seq_ts = [None] * n_u
+    for u, g in hs.groupby("user", sort=False):
+        uid = u_idx[u]
+        seq_items[uid] = g["item"].map(i_idx).to_numpy(np.int64)
+        seq_ts[uid] = g["timestamp"].to_numpy(np.int64)
+    mask_id, pad_id = n_i, n_i + 1
+
+    def build_batch(user_rows, rng):
+        b = len(user_rows)
+        ids = np.full((b, BERT_LEN), pad_id, dtype=np.int64)
+        labels = np.full((b, BERT_LEN), -100, dtype=np.int64)
+        tfeat = np.zeros((b, BERT_LEN, 4), dtype=np.float32)
+        for row, ui in enumerate(user_rows):
+            it = seq_items[ui]
+            ts = seq_ts[ui]
+            n = len(it)
+            if n == 0:
+                continue
+            start = 0 if n <= BERT_LEN else int(rng.integers(0, n - BERT_LEN + 1))
+            m = min(BERT_LEN, n)
+            end = start + m
+            seg = it[start:end]
+            st = ts[start:end]
+            ids[row, :m] = seg
+            n_mask = max(1, int(round(0.2 * m)))
+            mask_pos = rng.choice(m, size=n_mask, replace=False)
+            for pos in mask_pos:
+                labels[row, pos] = seg[pos]
+                r = rng.random()
+                if r < 0.8:
+                    ids[row, pos] = mask_id
+                elif r < 0.9:
+                    ids[row, pos] = int(rng.integers(0, n_i))
+                pg = (st[pos] - st[pos - 1]) / BERT_DAY if pos > 0 else 0.0
+                ng = (st[pos + 1] - st[pos]) / BERT_DAY if pos < m - 1 else 0.0
+                tfeat[row, pos] = [math.log1p(max(0.0, pg)),
+                                   math.log1p(max(0.0, ng)),
+                                   1.0 if pos > 0 else 0.0,
+                                   1.0 if pos < m - 1 else 0.0]
+        return (torch.from_numpy(ids).to(BERT_DEVICE),
+                torch.from_numpy(labels).to(BERT_DEVICE),
+                torch.from_numpy(tfeat).to(BERT_DEVICE))
+
+    model = BERT4Rec(n_i).to(BERT_DEVICE)
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=0.01)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs)
+    t0 = time.time()
+    for ep in range(1, epochs + 1):
+        model.train()
+        rng = np.random.default_rng(seed * 10000 + ep)
+        order = rng.permutation(n_u)
+        for s in range(0, n_u, 256):
+            rows = order[s:s + 256]
+            ids, labels, tfeat = build_batch(rows, rng)
+            pad_mask = (ids == pad_id)
+            h = model(ids, tfeat, pad_mask)
+            mask = labels.ne(-100)
+            loss = F.cross_entropy(model.out(h[mask]), labels[mask])
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            opt.step()
+        sched.step()
+    print(f"  BERT4Rec: {n_u:,} users, {n_i:,} items, {epochs} epochs ({time.time() - t0:.0f}s)",
+          flush=True)
+    return {"model": model.eval(), "u_idx": u_idx, "i_idx": i_idx,
+            "seq_items": seq_items, "seq_ts": seq_ts,
+            "n_items": n_i, "mask_id": mask_id, "pad_id": pad_id}
+
+
+@torch.no_grad()
+def bert_score_candidates(meta, cands, users, ts, batch=512):
+    """Logit of each candidate item at a mask inserted at timestamp t."""
+    model = meta["model"]
+    mask_id = meta["mask_id"]
+    pad_id = meta["pad_id"]
+    out = np.full(len(cands), -1e9, dtype=np.float32)
+    for s in range(0, len(cands), batch):
+        e = min(s + batch, len(cands))
+        b = e - s
+        ids = np.full((b, BERT_LEN), pad_id, dtype=np.int64)
+        tfeat = np.zeros((b, BERT_LEN, 4), dtype=np.float32)
+        mask_pos = np.zeros(b, dtype=np.int64)
+        target = np.zeros(b, dtype=np.int64)
+        ok = np.zeros(b, dtype=bool)
+        for row in range(b):
+            uid = meta["u_idx"].get(users[s + row])
+            ci = meta["i_idx"].get(cands[s + row])
+            if uid is None or ci is None:
+                continue
+            it = meta["seq_items"][uid]
+            st = meta["seq_ts"][uid]
+            t = int(ts[s + row])
+            n = len(it)
+            pos = int(np.searchsorted(st, t, side="left"))
+            max_left = min(pos, BERT_LEN - 1)
+            max_right = min(n - pos, BERT_LEN - 1)
+            left = max_left
+            right = min(max_right, BERT_LEN - 1 - left)
+            if left + right < BERT_LEN - 1:
+                left = min(max_left, BERT_LEN - 1 - right)
+            seq = np.concatenate([it[pos - left:pos], [mask_id], it[pos:pos + right]])
+            m = len(seq)
+            ids[row, :m] = seq.astype(np.int64)
+            mask_pos[row] = left
+            pg = (t - st[pos - 1]) / BERT_DAY if pos > 0 else 0.0
+            ng = (st[pos] - t) / BERT_DAY if pos < n else 0.0
+            tfeat[row, left] = [math.log1p(max(0.0, pg)),
+                                math.log1p(max(0.0, ng)),
+                                1.0 if pos > 0 else 0.0,
+                                1.0 if pos < n else 0.0]
+            target[row] = ci
+            ok[row] = True
+        pad_mask = torch.from_numpy(ids == pad_id).to(BERT_DEVICE)
+        h = model(torch.from_numpy(ids).to(BERT_DEVICE),
+                  torch.from_numpy(tfeat).to(BERT_DEVICE), pad_mask)
+        logits = model.out(h[torch.arange(b, device=BERT_DEVICE),
+                             torch.from_numpy(mask_pos).to(BERT_DEVICE)])
+        vals = logits[torch.arange(b, device=BERT_DEVICE),
+                      torch.from_numpy(target).to(BERT_DEVICE)].cpu().numpy()
+        out[s:e] = np.where(ok, vals, -1e9)
+    return out
+
+
+def bert_score_diff(meta, target_df):
+    """score(item1) - score(item2) from the BERT4Rec mask logits."""
+    item1 = target_df["item1"].to_numpy()
+    item2 = target_df["item2"].to_numpy()
+    users = target_df["user"].to_numpy()
+    ts = target_df["timestamp"].to_numpy(np.int64)
+    cands = np.concatenate([item1, item2])
+    use_users = np.concatenate([users, users])
+    use_ts = np.concatenate([ts, ts])
+    scores = bert_score_candidates(meta, cands, use_users, use_ts)
+    n = len(item1)
+    return scores[:n] - scores[n:]
+
+
 # Five disjoint 2% folds; each pair is scored by a model that never saw its fold.
 rng4 = np.random.default_rng(SEED)
 perm4 = rng4.permutation(len(fit4))
@@ -1617,6 +1809,19 @@ bpr_acc4 = accuracy(val4["which"],
                     np.where(d_bpr_val4 >= 0, val4["item1"], val4["item2"]))
 print(f"task 4 validation: BPR {bpr_acc4:.4f} | time-aware ranker {acc4:.4f}")
 
+# Small BERT4Rec sequence blend.  The ranker remains the main model; BERT gets
+# a fixed 0.2 weight on standardized decision scores (selected on seed 67 and
+# confirmed on seed 1234).
+print("training BERT4Rec for Task 4 validation ...", flush=True)
+bert_meta_val4 = fit_bert4(fit4, seed=SEED)
+d_bert_val4 = bert_score_diff(bert_meta_val4, val4)
+score_val4_z = score_val4 / (np.std(score_val4) + 1e-9)
+d_bert_val4_z = d_bert_val4 / (np.std(d_bert_val4) + 1e-9)
+score_val4_blend = score_val4_z + BERT_BLEND * d_bert_val4_z
+val_pred4_bert = np.where(score_val4_blend >= 0, val4["item1"], val4["item2"])
+acc4_bert = accuracy(val4["which"], val_pred4_bert)
+print(f"task 4 validation: ranker + BERT blend {acc4_bert:.4f}")
+
 
 # In[13]:
 
@@ -1645,7 +1850,14 @@ D_test4 = np.nan_to_num(np.column_stack([d_bpr_test4, F1_test4 - F2_test4,
                         nan=0.0, posinf=0.0, neginf=0.0)
 
 score4 = ranker4.decision_function(scaler4.transform(D_test4))
-pred4 = np.where(score4 >= 0, TEST[4]["item1"].to_numpy(), TEST[4]["item2"].to_numpy())
+
+print("training BERT4Rec for Task 4 test ...", flush=True)
+bert_meta_test4 = fit_bert4(TRAIN[4], seed=SEED)
+d_bert_test4 = bert_score_diff(bert_meta_test4, TEST[4])
+score4_z = score4 / (np.std(score4) + 1e-9)
+d_bert_test4_z = d_bert_test4 / (np.std(d_bert_test4) + 1e-9)
+score4_blend = score4_z + BERT_BLEND * d_bert_test4_z
+pred4 = np.where(score4_blend >= 0, TEST[4]["item1"].to_numpy(), TEST[4]["item2"].to_numpy())
 print(f"test: picked item1 in {np.mean(pred4 == TEST[4]['item1'].to_numpy()):.3f} of rows")
 write_predictions(4, pred4)
 check_output(4)

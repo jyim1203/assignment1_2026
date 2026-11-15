@@ -265,9 +265,10 @@ size-biased 952; 95% of pairs have both items unseen). So the timestamp is real 
 |---|---|
 | Popularity | 0.520 |
 | BPR 5 factors (baseline recipe) | 0.811 |
-| BPR 384 factors, 300 epochs | 0.8818 |
+| BPR 384 factors, 300 epochs | 0.8817 |
 | BPR + local-popularity blend | 0.893 |
-| **Time-aware pairwise ranker** | **0.9274** |
+| Time-aware pairwise ranker | 0.9275 |
+| **Ranker + 0.2 * BERT4Rec** | **0.9309** |
 
 The baseline BPR scores 0.811 on this split vs the leaderboard 0.8036/0.8007, so the split is
 well calibrated.
@@ -293,7 +294,8 @@ the fold's interactions are positives, each paired with a popularity-weighted un
 BPR is refit on each history (5 models). The ranker is a logistic regression
 (`fit_intercept=False`, `C=2.0`, scale-only standardisation) on positive-minus-negative
 feature differences, trained with both orientations. At prediction time the BPR feature is the
-average of the five fold models, matching the training distribution. Validation **0.9274**.
+average of the five fold models, matching the training distribution. Validation **0.9275**
+for the ranker alone; a small BERT4Rec blend raises it to **0.9309**.
 
 Time-local popularity alone: +/-45d 0.7425, exponential `tau=7d` 0.7521, normalised +/-30d
 log-ratio 0.7523. Item-item CF with a time kernel: 0.616 (all history) -> 0.740 (`tau=7d`), but
@@ -307,13 +309,21 @@ Task 4 follow-up experiments:
   next-five recent sums/max, two-sided (previous + next) evidence, reverse transitions, and
   candidate out-degree. Seed 67: 0.9246 -> 0.9270; seed 1234: 0.9257 -> 0.9275. The gain is
   concentrated in forward transition probability and candidate out-degree; reverse features add
-  little. Integrated; combined with time-decay, notebook **0.9274** (BPR 0.8818).
+  little. Integrated; combined with time-decay, notebook **0.9275** before BERT (BPR 0.8817).
 - Time-decayed transition counts: weighted the previous/forward counts by 30/90/365-day
   exponential kernels. Seed 67: 0.9270 -> 0.9279; seed 1234: 0.9275 -> 0.9279. Truly global
   windowed transition counts (events near `t` across all users) hurt, 0.9265, so only user-gap
   decay was kept.
+- BERT4Rec blend: a 2-layer / 128d bidirectional transformer with item, position and
+  target-gap embeddings, trained for 50 epochs on random masked windows. BERT alone scored
+  0.8736 on seed 67 and 0.8675 on seed 1234. Blending standardized ranker and BERT scores with
+  weight 0.2 improved 0.9279 -> 0.9306 (seed 67) and 0.9279 -> 0.9309 (seed 1234); the final
+  notebook went 0.9275 -> **0.9309**. Adding BERT as a ranker feature instead hurt badly
+  (0.9091), so it is used only as a post-hoc blend. A single BERT model trained on the 98%
+  history gave the same blend gain as averaging the five fold BERT models, so the notebook
+  trains one validation model on `fit4` and one test model on `TRAIN[4]`.
 - Markov transition features: 0.9215 -> 0.9232 on seed 67 and 0.9217 -> 0.9252 on seed 1234.
-  Integrated; the final notebook scores **0.9274** with BPR 0.8818.
+  Integrated; the final notebook scores **0.9275** before BERT (BPR 0.8817).
 - Item-item similarity to the user's recent items hurt on its own; all temporal features together
   scored 0.9216. XGBoost on the ranker features was worse (0.9204).
 - Recent-window BPR on each user's last 10 / 20 / 50 interactions (128 factors, 200 epochs):
