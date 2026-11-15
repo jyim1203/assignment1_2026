@@ -247,6 +247,12 @@ so the shared split change applies to both.
 - Conclusion for Task 2: BPR remains the strongest practical model; do not re-run LightGCN
   without a GPU or a sampled-subgraph implementation. EASE/MultVAE are the remaining plausible
   new model classes, but both are expensive at 51k items.
+- MultVAE (2026-11-15, RTX 5070): 600 hidden / 200 latent, tanh, dropout 0.5, multinomial
+  likelihood, KL annealed over 10 epochs, batch 512, Adam 1e-3. Training is fast on GPU
+  (~1.2s/epoch), but validation peaked at **0.8666** (epoch 60) and declined after 200 epochs.
+  Still far below BPR 0.933. The autoencoder family does not match this split's BPR strength.
+  GPU setup used for the probe: `torch 2.14.1+cu130`; the repo requirements still pin the CPU
+  build `torch==2.15.0`.
 
 ## Task 4: interaction prediction with timestamp (validation accuracy)
 
