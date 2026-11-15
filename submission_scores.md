@@ -1,12 +1,15 @@
 # CSE 158 Assignment 1 - Submission Scores
 
-Scores are in task order 1-6. Submission 3 is the most recent run and currently #1.
+Scores are in task order 1-6. Row 4 is the most recent run; Top is the current leaderboard best.
 Lower is better for Tasks 1, 3, and 6; higher is better for Tasks 2, 4, and 5.
 
 |Submission|Task 1 (MSE)|Task 2 (accuracy)|Task 3 (MSE)|Task 4 (accuracy)|Task 5 (accuracy)|Task 6 (MAE)|
 |-|-:|-:|-:|-:|-:|-:|
 |1|0.5931128720084007|0.9226|0.7776287522751019|0.9003|0.8697716221510382|12,725,088.95880452|
 |2|0.5799074938449701|0.9222|0.7776287522751019|0.9007|0.8697255317677967|8,601,925.120132858|
+|3 (old)|0.5799074938449701|0.9224|0.7463642224849302|0.9067|0.874772428732745|8,601,925.120132858|
+|4 (new)|0.5799074938449701|0.9221|0.7463642224849302|0.9128|0.8848892678542623|8,601,925.120132858|
+|Top|0.5035047456664071|0.9526|0.657373610559672|0.9499|0.9266702002627152|8,130,946.529816622|
 
 
 
