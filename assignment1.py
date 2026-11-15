@@ -714,7 +714,7 @@ check_output(1)
 # `implicit.bpr.BayesianPersonalizedRanking` on the binary user x item matrix: 384 factors,
 # 300 epochs, learning rate 0.05, regularization 0.01. Each seed's score difference is
 # standardized before averaging, then the higher-scoring item is chosen. Validation accuracy:
-# **0.9351**. The final models are refit on all training rows and written to
+# **0.9349**. The final models are refit on all training rows and written to
 # `predictions/task_2_predictions.csv`.
 # 
 
@@ -861,9 +861,23 @@ print(f"best bias: lam_u={best_bias_3[0]}, lam_i={best_bias_3[1]}, "
 #   last 7 and 30 days,
 # * a global rating trend (mean of all fit ratings before `t`).
 # 
-# The booster is trained on the residual of a **cross-fitted** bias model, so no
-# training row sees a margin that was shrunk using its own rating. At prediction
-# time the margin comes from the bias model fitted on all fit rows.
+# On top of that, the final model adds the Task 1 feature stack:
+# 
+# * user/item rating-distribution features (low-rating fraction and rating-class
+#   proportions);
+# * item-item kNN residual estimates and support features (`knn_est`, `knn_den`,
+#   `knn_n`, `knn_max`, `knn_mean`, and `bias + 0.6 * knn_est`).
+# 
+# Bias and kNN features are **cross-fitted** over five folds for every training
+# row, so no row is scored by a model that saw its rating. Validation/test
+# features use the full fit. The booster still predicts the bias residual and
+# adds the full-fit bias back at prediction time.
+# 
+# Validation: bias 0.9569 RMSE -> time features 0.9456 -> feature stack **0.9397
+# RMSE (0.8831 MSE)**. A second split (seed 1234) confirmed the gain at **0.9414
+# RMSE (0.8862 MSE)**. The kNN block is the main driver; distribution features add
+# a small amount. Selected config: depth 4, 300 trees, lr 0.04 (the 200-tree
+# variant is within 0.0002 RMSE).
 # 
 
 # In[21]:
@@ -995,20 +1009,69 @@ def make_feature_builder(fit_df, lam=5.0):
 # In[22]:
 
 
+# --- Task 3: time-aware features + distribution + item-item kNN ------------
+import scipy.sparse as sp
+from implicit.nearest_neighbours import all_pairs_knn
 from xgboost import XGBRegressor
 
+T3_KNN_K, T3_KNN_LAM, T3_KNN_W = 25, 100.0, 0.6
 
-def cross_fitted_bias(fit_df, k=5, seed=SEED, **bias_kwargs):
-    """Out-of-fold bias predictions: each row is scored by a model that never saw it."""
-    rng = np.random.default_rng(seed)
+
+def t3_oof_knn(fit_df, k=5, K=T3_KNN_K, lam=T3_KNN_LAM):
+    """Cross-fitted bias predictions and item-item kNN features."""
+    rng = np.random.default_rng(SEED)
     folds = np.array_split(rng.permutation(len(fit_df)), k)
-    oof = np.zeros(len(fit_df))
+    bias_oof = np.zeros(len(fit_df))
+    cols = ["knn_est", "knn_den", "knn_n", "knn_max", "knn_mean"]
+    knn_oof = np.zeros((len(fit_df), len(cols)))
     for j, idx in enumerate(folds):
         rest = np.concatenate([folds[m] for m in range(k) if m != j])
         sub = fit_df.iloc[rest]
-        oof[idx] = predict_bias(fit_bias_model(sub, **bias_kwargs), fit_df.iloc[idx])
-    return oof
+        target = fit_df.iloc[idx]
+        print(f"  fold {j + 1}/{k}: fit {len(sub):,}, target {len(target):,}",
+              flush=True)
+        m = fit_bias_model(sub, best_bias_3[0], best_bias_3[1], n_iters=4)
+        bias_oof[idx] = predict_bias(m, target)
+        knn_oof[idx] = t1_knn_features(sub, target, m, K=K, lam=lam).to_numpy()
+    return bias_oof, pd.DataFrame(knn_oof, columns=cols)
 
+
+def t3_knn_block(bias_pred, knn):
+    block = knn.copy()
+    block["knn_pred"] = bias_pred + T3_KNN_W * block["knn_est"]
+    return block
+
+
+t0 = time.time()
+oof3, knn_oof3 = t3_oof_knn(fit3)
+bias_fit3 = fit_bias_model(fit3, best_bias_3[0], best_bias_3[1], n_iters=4)
+bias_val3 = predict_bias(bias_fit3, val3)
+print(f"cross-fitted bias {time.time() - t0:.0f}s | "
+      f"bias RMSE {rmse(val3['rating'], bias_val3):.4f}")
+
+ua3 = t1_build_stats(fit3, "user", "u")
+ia3 = t1_build_stats(fit3, "item", "i")
+X3_dist_train = t1_static_features(
+    fit3, ua3, ia3, oof3, loo_own=fit3["rating"].to_numpy(dtype=float)
+).add_prefix("dist_")
+X3_dist_val = t1_static_features(val3, ua3, ia3, bias_val3).add_prefix("dist_")
+
+build3 = make_feature_builder(fit3)
+t0 = time.time()
+X3_time_train = build3(fit3, is_fit=True)
+X3_time_val = build3(val3)
+print(f"time features {X3_time_train.shape[1]} columns, built in "
+      f"{time.time() - t0:.0f}s")
+
+knn_val = t1_knn_features(fit3, val3, bias_fit3, K=T3_KNN_K, lam=T3_KNN_LAM)
+X3_train = pd.concat(
+    [X3_time_train, X3_dist_train, t3_knn_block(oof3, knn_oof3)], axis=1
+)
+X3_val = pd.concat(
+    [X3_time_val, X3_dist_val, t3_knn_block(bias_val3, knn_val)], axis=1
+)
+y3_resid = fit3["rating"].to_numpy(dtype=float) - oof3
+print(f"task 3 feature matrices: train {X3_train.shape}, val {X3_val.shape}")
 
 XGB_FIXED = dict(subsample=0.8, colsample_bytree=0.8, min_child_weight=200,
                  reg_lambda=5.0, tree_method="hist", n_jobs=-1, random_state=SEED)
@@ -1018,20 +1081,6 @@ XGB_CONFIGS_3 = [
     dict(max_depth=5, n_estimators=300, learning_rate=0.04),
 ]
 
-t0 = time.time()
-oof3 = cross_fitted_bias(fit3, lam_u=best_bias_3[0], lam_i=best_bias_3[1], n_iters=4)
-bias_fit3 = fit_bias_model(fit3, best_bias_3[0], best_bias_3[1], n_iters=4)
-bias_val3 = predict_bias(bias_fit3, val3)
-print(f"cross-fitted bias {time.time() - t0:.0f}s | "
-      f"bias RMSE {rmse(val3['rating'], bias_val3):.4f}")
-
-build3 = make_feature_builder(fit3)
-t0 = time.time()
-X3_train = build3(fit3, is_fit=True)
-X3_val = build3(val3)
-y3_resid = fit3["rating"].to_numpy(dtype=float) - oof3
-print(f"features {X3_train.shape[1]} columns, built in {time.time() - t0:.0f}s")
-
 xgb_grid_3 = {}
 for cfg in XGB_CONFIGS_3:
     t0 = time.time()
@@ -1040,7 +1089,8 @@ for cfg in XGB_CONFIGS_3:
     pred = np.clip(bias_val3 + m.predict(X3_val), 0, 5)
     key = (cfg["max_depth"], cfg["n_estimators"], cfg["learning_rate"])
     xgb_grid_3[key] = rmse(val3["rating"], pred)
-    print(f"{cfg} -> RMSE {xgb_grid_3[key]:.4f} ({time.time() - t0:.0f}s)", flush=True)
+    print(f"{cfg} -> RMSE {xgb_grid_3[key]:.4f} ({time.time() - t0:.0f}s)",
+          flush=True)
 
 best_xgb_3 = min(xgb_grid_3, key=xgb_grid_3.get)
 print(f"best xgb: depth={best_xgb_3[0]}, trees={best_xgb_3[1]}, "
@@ -1053,27 +1103,47 @@ print(f"best xgb: depth={best_xgb_3[0]}, trees={best_xgb_3[1]}, "
 bias_rmse_3 = bias_grid_3[best_bias_3]
 xgb_rmse_3 = xgb_grid_3[best_xgb_3]
 print(f"task 3 validation: bias {bias_rmse_3:.4f} | xgb {xgb_rmse_3:.4f}")
-print(f"-> using bias + XGBoost residual model (depth={best_xgb_3[0]}, "
-      f"trees={best_xgb_3[1]}, lr={best_xgb_3[2]})")
+print(f"-> using time + distribution + kNN feature stack "
+      f"(depth={best_xgb_3[0]}, trees={best_xgb_3[1]}, lr={best_xgb_3[2]})")
 
-# Refit on all training rows. The booster sees cross-fitted bias residuals,
-# so every training row gets an honest margin.
+# Refit on all training rows. Every training row gets an honest cross-fitted
+# bias and kNN margin, and the test features use the full training history.
 full_bias_3 = fit_bias_model(TRAIN[3], best_bias_3[0], best_bias_3[1], n_iters=4)
-full_oof_3 = cross_fitted_bias(TRAIN[3], lam_u=best_bias_3[0],
-                               lam_i=best_bias_3[1], n_iters=4)
+full_oof_3, full_knn_oof_3 = t3_oof_knn(TRAIN[3])
+ua3_full = t1_build_stats(TRAIN[3], "user", "u")
+ia3_full = t1_build_stats(TRAIN[3], "item", "i")
+X3_dist_full = t1_static_features(
+    TRAIN[3], ua3_full, ia3_full, full_oof_3,
+    loo_own=TRAIN[3]["rating"].to_numpy(dtype=float),
+).add_prefix("dist_")
 build_full_3 = make_feature_builder(TRAIN[3])
-X3_full = build_full_3(TRAIN[3], is_fit=True)
-X3_test = build_full_3(TEST[3])
+X3_time_full = build_full_3(TRAIN[3], is_fit=True)
+X3_time_test = build_full_3(TEST[3])
+X3_full = pd.concat(
+    [X3_time_full, X3_dist_full, t3_knn_block(full_oof_3, full_knn_oof_3)],
+    axis=1,
+)
+
+bias_test3 = predict_bias(full_bias_3, TEST[3])
+X3_dist_test = t1_static_features(
+    TEST[3], ua3_full, ia3_full, bias_test3
+).add_prefix("dist_")
+knn_test = t1_knn_features(
+    TRAIN[3], TEST[3], full_bias_3, K=T3_KNN_K, lam=T3_KNN_LAM
+)
+X3_test = pd.concat(
+    [X3_time_test, X3_dist_test, t3_knn_block(bias_test3, knn_test)], axis=1
+)
+
 resid_full = TRAIN[3]["rating"].to_numpy(dtype=float) - full_oof_3
 cfg_3 = dict(max_depth=best_xgb_3[0], n_estimators=best_xgb_3[1],
              learning_rate=best_xgb_3[2])
 final_3 = XGBRegressor(**cfg_3, **XGB_FIXED)
 final_3.fit(X3_full, resid_full)
-pred3 = np.clip(predict_bias(full_bias_3, TEST[3]) + final_3.predict(X3_test), 0, 5)
+pred3 = np.clip(bias_test3 + final_3.predict(X3_test), 0, 5)
 
 print(f"task 3 | validation MSE = {xgb_rmse_3 ** 2:.4f}")
 print("first predictions:", pred3[:5].round(3))
-
 write_predictions(3, pred3)
 check_output(3)
 
@@ -1103,7 +1173,7 @@ check_output(3)
 # differences learns the weights. At prediction time the BPR feature is the average of the five
 # fold models.
 # 
-# Validation accuracy: **0.9214** (time-blind 384-factor BPR: 0.8817). The final model is
+# Validation accuracy: **0.9215** (time-blind 384-factor BPR: 0.8818). The final model is
 # written to `predictions/task_4_predictions.csv`.
 # 
 
@@ -1301,8 +1371,8 @@ check_output(4)
 #   popularity-weighted unseen item, using the remaining history as the prefix.
 # 
 # **Final model: full-history BPR + short-term BPR + first-order Markov.**
-# * 3-seed BPR ensemble on the full binary interaction matrix: **0.8798**.
-# * 3-seed BPR ensemble trained only on each user's last 20 interactions: **0.8509** alone, but
+# * 3-seed BPR ensemble on the full binary interaction matrix: **0.8797**.
+# * 3-seed BPR ensemble trained only on each user's last 20 interactions: **0.8510** alone, but
 #   it captures short-term intent and adds signal on top of the full-history model.
 # * First-order Markov chain over consecutive `(last, next)` pairs: **0.6135** alone (30.5%
 #   transition coverage), but it corrects a few BPR errors.

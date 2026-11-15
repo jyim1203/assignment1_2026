@@ -96,7 +96,7 @@ static bias model cannot see. The recipe that works:
 Ablation: without the time / as-of features the same booster scores ~0.9565, i.e. the gain comes
 from the point-in-time features, not from the trees themselves.
 
-### Task 3 feature-stack extension (2026-11-14 experiments; candidate, not yet integrated)
+### Task 3 feature-stack extension (2026-11-14; integrated)
 
 Ported the Task 1 rating-distribution and item-item kNN features into the Task 3 time-aware
 residual model. All training-row features are cross-fitted over five folds; validation features
@@ -111,6 +111,9 @@ Seed-67 ablation:
 | + distribution only | 0.8925 | 0.9447 |
 | + kNN only | 0.8840 | 0.9402 |
 | + distribution + kNN | **0.8833** | **0.9399** |
+
+The ablation table uses the 200-tree / lr 0.05 booster. The final notebook uses 300 trees / lr
+0.04 and scores **0.8831 MSE / 0.9397 RMSE** on the same split.
 
 K/lam sweep on seed 67 (`time + distribution + kNN`, depth 4, 200 trees, lr 0.05):
 
@@ -132,17 +135,17 @@ configs:
 
 Conclusions:
 
-- The feature stack improves Task 3 validation MSE by ~1.1-1.2% (0.8942 -> 0.8833 on seed 67,
+- The feature stack improves Task 3 validation MSE by ~1.1-1.2% (0.8942 -> 0.8831 on seed 67,
   0.8963 -> 0.8862 on seed 1234). The kNN block is the main driver; distribution features add a
   small amount.
-- `K=25` is the best 3-seed average; `lam=50` and `lam=100` are tied. Use `K=25, lam=50` for
-  consistency with Task 1, or `K=25, lam=100` for the nominal best mean. The choice is inside
-  noise.
-- Deeper/longer XGBoost does not help: depth 5 / 300 trees / lr 0.04 gave 0.8837 vs 0.8833 for
-  depth 4 / 200 / 0.05 on seed 67.
+- `K=25` is the best 3-seed average; `lam=50` and `lam=100` are tied. The notebook uses
+  `K=25, lam=100` (nominal best mean); `K=25, lam=50` is statistically identical.
+- Final selected booster: depth 4, 300 trees, lr 0.04. The 200-tree / lr 0.05 variant is within
+  0.0002 RMSE. Deeper (depth 5) does not help.
 - This is validation-only. Task 3 test MSE is already much lower than validation (0.7009/0.7776
   on the leaderboard vs ~0.89 validation), so the leaderboard gain may be smaller.
-- Not yet integrated into the notebook or prediction files.
+- Integrated into the notebook: Task 3 predictions were regenerated from `K=25, lam=100`,
+  depth 4 / 300 trees / lr 0.04. Final validation: 0.8831 MSE / 0.9397 RMSE.
 
 ## Task 2: interaction prediction (validation accuracy)
 
@@ -196,9 +199,9 @@ size-biased 952; 95% of pairs have both items unseen). So the timestamp is real 
 |---|---|
 | Popularity | 0.520 |
 | BPR 5 factors (baseline recipe) | 0.811 |
-| BPR 384 factors, 300 epochs | 0.8817 |
+| BPR 384 factors, 300 epochs | 0.8818 |
 | BPR + local-popularity blend | 0.893 |
-| **Time-aware pairwise ranker** | **0.9214** |
+| **Time-aware pairwise ranker** | **0.9215** |
 
 The baseline BPR scores 0.811 on this split vs the leaderboard 0.8036/0.8007, so the split is
 well calibrated.
@@ -218,7 +221,7 @@ the fold's interactions are positives, each paired with a popularity-weighted un
 BPR is refit on each history (5 models). The ranker is a logistic regression
 (`fit_intercept=False`, `C=1.0`, scale-only standardisation) on positive-minus-negative
 feature differences, trained with both orientations. At prediction time the BPR feature is the
-average of the five fold models, matching the training distribution. Validation **0.9214**.
+average of the five fold models, matching the training distribution. Validation **0.9215**.
 
 Time-local popularity alone: +/-45d 0.7425, exponential `tau=7d` 0.7521, normalised +/-30d
 log-ratio 0.7523. Item-item CF with a time kernel: 0.616 (all history) -> 0.740 (`tau=7d`), but
@@ -251,8 +254,8 @@ and pairs it with a popularity-weighted unseen item, using the remaining history
 | BPR 5 factors (baseline recipe) | 0.8320 |
 | BPR 128 factors, 200 epochs | 0.8760 |
 | BPR 384 factors, 300 epochs | 0.8779 |
-| BPR 128/200, 3-seed ensemble | 0.8798 |
-| Recent-20 BPR 128/200, 3-seed ensemble | 0.8509 |
+| BPR 128/200, 3-seed ensemble | 0.8797 |
+| Recent-20 BPR 128/200, 3-seed ensemble | 0.8510 |
 | **Full BPR + 0.3 * recent-20 + 2.0 * Markov-1** | **0.8850** |
 
 The winning blend uses the 3-seed full-history BPR (128 factors, 200 epochs) as the main score,
@@ -263,7 +266,7 @@ item-item features add nothing on top of BPR.
 
 Dead ends: second-order Markov (0.5208, 4.3% coverage); conditional "use Markov when a transition
 exists" (0.8642, worse than BPR because BPR is stronger even on covered rows, 0.9137 vs 0.8731);
-recent-20 BPR alone (0.8509); popularity as a blend term (hurts); item-item last-20 on top of the
+recent-20 BPR alone (0.8510); popularity as a blend term (hurts); item-item last-20 on top of the
 blend (+0.0003, noise). A single 384/300 BPR blended with the same recent/Markov parts scores
 0.8834, below the 128/200 3-seed ensemble, so the ensemble is the better use of compute.
 
