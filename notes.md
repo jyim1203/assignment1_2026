@@ -246,9 +246,9 @@ size-biased 952; 95% of pairs have both items unseen). So the timestamp is real 
 |---|---|
 | Popularity | 0.520 |
 | BPR 5 factors (baseline recipe) | 0.811 |
-| BPR 384 factors, 300 epochs | 0.8818 |
+| BPR 384 factors, 300 epochs | 0.8822 |
 | BPR + local-popularity blend | 0.893 |
-| **Time-aware pairwise ranker** | **0.9213** |
+| **Time-aware pairwise ranker** | **0.9245** |
 
 The baseline BPR scores 0.811 on this split vs the leaderboard 0.8036/0.8007, so the split is
 well calibrated.
@@ -261,19 +261,29 @@ Features (computed from a history frame, per candidate item at time `t`):
   (`log1p(local) - log1p(global * window_share)`);
 - item age at `t` (`t - first_ts`) and `last_ts - t`;
 - gap to the nearest item interaction before / after `t`;
-- item mean / std rating.
+- item mean / std rating;
+- first-order Markov features from the last five history items: log transition count from
+  the last item, transition probability, and recent sum / max.
 
 Training set: five disjoint 2% folds of `fit4`. For each fold the other 98% is the history;
 the fold's interactions are positives, each paired with a popularity-weighted unseen item.
 BPR is refit on each history (5 models). The ranker is a logistic regression
-(`fit_intercept=False`, `C=1.0`, scale-only standardisation) on positive-minus-negative
+(`fit_intercept=False`, `C=2.0`, scale-only standardisation) on positive-minus-negative
 feature differences, trained with both orientations. At prediction time the BPR feature is the
-average of the five fold models, matching the training distribution. Validation **0.9213**.
+average of the five fold models, matching the training distribution. Validation **0.9245**.
 
 Time-local popularity alone: +/-45d 0.7425, exponential `tau=7d` 0.7521, normalised +/-30d
 log-ratio 0.7523. Item-item CF with a time kernel: 0.616 (all history) -> 0.740 (`tau=7d`), but
 it adds nothing on top of BPR (ablation 0.8941 -> 0.8942). XGBoost on the ranker features is
 slightly worse than logistic regression (0.915 vs 0.919 in 2-fold CV).
+
+Task 4 follow-up experiments:
+
+- More negatives per positive (3 / 5): 0.9212 / 0.9213 vs 0.9215 for one negative. No gain.
+- Markov transition features: 0.9215 -> 0.9232 on seed 67 and 0.9217 -> 0.9252 on seed 1234.
+  Integrated; the final notebook scores **0.9245** with BPR 0.8822.
+- Item-item similarity to the user's recent items hurt on its own; all temporal features together
+  scored 0.9216. XGBoost on the ranker features was worse (0.9204).
 
 Task 4 gotchas:
 
@@ -301,9 +311,9 @@ and pairs it with a popularity-weighted unseen item, using the remaining history
 | BPR 5 factors (baseline recipe) | 0.8320 |
 | BPR 128 factors, 200 epochs | 0.8760 |
 | BPR 384 factors, 300 epochs | 0.8779 |
-| BPR 128/200, 3-seed ensemble | 0.8798 |
-| Recent-20 BPR 128/200, 3-seed ensemble | 0.8510 |
-| **Full BPR + 0.3 * recent-20 + 2.0 * Markov-1** | **0.8852** |
+| BPR 128/200, 3-seed ensemble | 0.8797 |
+| Recent-20 BPR 128/200, 3-seed ensemble | 0.8507 |
+| **Full BPR + 0.3 * recent-20 + 2.0 * Markov-1** | **0.8851** |
 
 The winning blend uses the 3-seed full-history BPR (128 factors, 200 epochs) as the main score,
 adds a 3-seed BPR trained only on each user's last 20 interactions (short-term intent), and a
@@ -313,7 +323,7 @@ item-item features add nothing on top of BPR.
 
 Dead ends: second-order Markov (0.5208, 4.3% coverage); conditional "use Markov when a transition
 exists" (0.8642, worse than BPR because BPR is stronger even on covered rows, 0.9137 vs 0.8731);
-recent-20 BPR alone (0.8510); popularity as a blend term (hurts); item-item last-20 on top of the
+recent-20 BPR alone (0.8507); popularity as a blend term (hurts); item-item last-20 on top of the
 blend (+0.0003, noise). A single 384/300 BPR blended with the same recent/Markov parts scores
 0.8834, below the 128/200 3-seed ensemble, so the ensemble is the better use of compute.
 

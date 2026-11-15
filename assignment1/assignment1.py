@@ -714,7 +714,7 @@ check_output(1)
 # `implicit.bpr.BayesianPersonalizedRanking` on the binary user x item matrix: 384 factors,
 # 300 epochs, learning rate 0.05, regularization 0.01. Each seed's score difference is
 # standardized before averaging, then the higher-scoring item is chosen. Validation accuracy:
-# **0.9347**. The final models are refit on all training rows and written to
+# **0.9348**. The final models are refit on all training rows and written to
 # `predictions/task_2_predictions.csv`.
 # 
 
@@ -1264,7 +1264,9 @@ check_output(3)
 # * global popularity and local popularity around `t`: a +/-45-day count, an exponential
 #   kernel with a 7-day scale, and a normalised +/-30-day log-ratio;
 # * the item's age at `t` and the gap to its nearest interaction before / after `t`;
-# * the item's mean and standard deviation of ratings.
+# * the item's mean and standard deviation of ratings;
+# * first-order Markov features from the user's last five history items to the candidate:
+#   log transition count from the last item, transition probability, and recent sum/max.
 # 
 # The ranker is trained on pairs generated from five disjoint 2% folds: for each fold the other
 # 98% is the history, the fold's interactions are positives, and each positive is paired with a
@@ -1272,7 +1274,7 @@ check_output(3)
 # differences learns the weights. At prediction time the BPR feature is the average of the five
 # fold models.
 # 
-# Validation accuracy: **0.9213** (time-blind 384-factor BPR: 0.8818). The final model is
+# Validation accuracy: **0.9245** (time-blind 384-factor BPR: 0.8822). The final model is
 # written to `predictions/task_4_predictions.csv`.
 # 
 
@@ -1289,6 +1291,8 @@ print(f"train {len(D):,} rows | test {len(T):,} rows")
 
 
 # --- Task 4: time-aware pairwise ranker on top of BPR ----------------------
+from collections import Counter
+
 from sklearn.linear_model import LogisticRegression
 from sklearn.preprocessing import StandardScaler
 
@@ -1296,6 +1300,8 @@ DAY = 86400.0
 BPR4_KW = dict(factors=384, iterations=300, learning_rate=0.05, regularization=0.01)
 FEATS4 = ["global_log", "lp45", "exp7", "lp30_lr", "age_before", "age_after",
           "gap_before", "gap_after", "item_mean", "item_std"]
+MARKOV_COLS = ["markov_last_log", "markov_last_prob",
+               "markov_recent_sum", "markov_recent_max"]
 
 
 def bpr_score(model, u_idx, i_idx, users, items):
@@ -1368,6 +1374,57 @@ def time_diff(pos_items, neg_items, ts, tab):
     return out
 
 
+
+
+def build_user_seq(history):
+    seq = {}
+    for u, g in history.groupby("user", sort=False):
+        g = g.sort_values("timestamp")
+        seq[u] = (g["timestamp"].to_numpy(dtype=np.int64), g["item"].to_numpy())
+    return seq
+
+
+def build_transitions(history):
+    pair, out = Counter(), Counter()
+    for u, g in history.groupby("user", sort=False):
+        g = g.sort_values("timestamp")
+        items = g["item"].to_numpy()
+        for a, b in zip(items[:-1], items[1:]):
+            pair[(a, b)] += 1
+            out[a] += 1
+    return pair, out
+
+
+def markov_features(cand, user, t, seq, pair, out):
+    ts, items = seq.get(user, (None, None))
+    if ts is None:
+        return [0.0, 0.0, 0.0, 0.0]
+    k = int(np.searchsorted(ts, t, side="left"))
+    if k == 0:
+        return [0.0, 0.0, 0.0, 0.0]
+    recent = items[max(0, k - 5):k]
+    counts = [pair.get((it, cand), 0) for it in recent]
+    cnt_last = counts[-1]
+    denom_last = out.get(recent[-1], 0)
+    return [
+        float(np.log1p(cnt_last)),
+        float(cnt_last / (denom_last + 1.0)),
+        float(np.log1p(sum(counts))),
+        float(np.log1p(max(counts))),
+    ]
+
+
+def markov_diff(pos_items, neg_items, users, ts, seq, pair, out):
+    out_arr = np.empty((len(pos_items), len(MARKOV_COLS)))
+    for n in range(len(pos_items)):
+        t = int(ts[n])
+        u = users[n]
+        fp = markov_features(pos_items[n], u, t, seq, pair, out)
+        fn = markov_features(neg_items[n], u, t, seq, pair, out)
+        out_arr[n] = np.asarray(fp) - np.asarray(fn)
+    return out_arr
+
+
 # Five disjoint 2% folds; each pair is scored by a model that never saw its fold.
 rng4 = np.random.default_rng(SEED)
 perm4 = rng4.permutation(len(fit4))
@@ -1397,6 +1454,8 @@ for k, idx in enumerate(folds4):
                 break
 
     tab = build_item_tables(history)
+    seq_m = build_user_seq(history)
+    pair_m, out_m = build_transitions(history)
     model, u_idx, i_idx = fit_bpr(history, seed=SEED, **BPR4_KW)
     fold_models4.append((model, u_idx, i_idx))
 
@@ -1404,25 +1463,34 @@ for k, idx in enumerate(folds4):
              - bpr_score(model, u_idx, i_idx, pos["user"], neg))
     d_time = time_diff(pos["item"].to_numpy(), neg,
                        pos["timestamp"].to_numpy(dtype=np.int64), tab)
-    D4_parts.append(np.column_stack([d_bpr, d_time]))
+    d_markov = markov_diff(pos["item"].to_numpy(), neg, pos["user"].to_numpy(),
+                           pos["timestamp"].to_numpy(dtype=np.int64),
+                           seq_m, pair_m, out_m)
+    D4_parts.append(np.column_stack([d_bpr, d_time, d_markov]))
     print(f"  fold {k}: {len(pos):,} pairs ({time.time() - t0:.0f}s)", flush=True)
 
 D4 = np.nan_to_num(np.vstack(D4_parts), nan=0.0, posinf=0.0, neginf=0.0)
 scaler4 = StandardScaler(with_mean=False).fit(D4)
-ranker4 = LogisticRegression(max_iter=5000, C=1.0, fit_intercept=False)
+ranker4 = LogisticRegression(max_iter=5000, C=2.0, fit_intercept=False)
 ranker4.fit(scaler4.transform(np.vstack([D4, -D4])),
             np.concatenate([np.ones(len(D4)), np.zeros(len(D4))]))
 print("ranker coefficients:",
-      dict(zip(["bpr"] + FEATS4, ranker4.coef_[0].round(3))))
+      dict(zip(["bpr"] + FEATS4 + MARKOV_COLS, ranker4.coef_[0].round(3))))
 
 # ---- validation -----------------------------------------------------------
 tab4 = build_item_tables(fit4)
+seq_val4 = build_user_seq(fit4)
+pair_val4, out_val4 = build_transitions(fit4)
 F1_val4 = np.array([item_features(i, t, tab4) for i, t in
                     zip(val4["item1"], val4["timestamp"])])
 F2_val4 = np.array([item_features(i, t, tab4) for i, t in
                     zip(val4["item2"], val4["timestamp"])])
 d_bpr_val4 = np.mean([bpr_diff(m, ui, ii, val4) for m, ui, ii in fold_models4], axis=0)
-D_val4 = np.nan_to_num(np.column_stack([d_bpr_val4, F1_val4 - F2_val4]),
+d_markov_val4 = markov_diff(val4["item1"].to_numpy(), val4["item2"].to_numpy(),
+                            val4["user"].to_numpy(),
+                            val4["timestamp"].to_numpy(dtype=np.int64),
+                            seq_val4, pair_val4, out_val4)
+D_val4 = np.nan_to_num(np.column_stack([d_bpr_val4, F1_val4 - F2_val4, d_markov_val4]),
                        nan=0.0, posinf=0.0, neginf=0.0)
 
 score_val4 = ranker4.decision_function(scaler4.transform(D_val4))
@@ -1440,12 +1508,18 @@ print(f"task 4 validation: BPR {bpr_acc4:.4f} | time-aware ranker {acc4:.4f}")
 # Features use the full training file; the BPR feature is the average of the
 # five 98%-history fold models (the same distribution the ranker was trained on).
 tab_full4 = build_item_tables(TRAIN[4])
+seq_full4 = build_user_seq(TRAIN[4])
+pair_full4, out_full4 = build_transitions(TRAIN[4])
 F1_test4 = np.array([item_features(i, t, tab_full4) for i, t in
                      zip(TEST[4]["item1"], TEST[4]["timestamp"])])
 F2_test4 = np.array([item_features(i, t, tab_full4) for i, t in
                      zip(TEST[4]["item2"], TEST[4]["timestamp"])])
 d_bpr_test4 = np.mean([bpr_diff(m, ui, ii, TEST[4]) for m, ui, ii in fold_models4], axis=0)
-D_test4 = np.nan_to_num(np.column_stack([d_bpr_test4, F1_test4 - F2_test4]),
+d_markov_test4 = markov_diff(TEST[4]["item1"].to_numpy(), TEST[4]["item2"].to_numpy(),
+                             TEST[4]["user"].to_numpy(),
+                             TEST[4]["timestamp"].to_numpy(dtype=np.int64),
+                             seq_full4, pair_full4, out_full4)
+D_test4 = np.nan_to_num(np.column_stack([d_bpr_test4, F1_test4 - F2_test4, d_markov_test4]),
                         nan=0.0, posinf=0.0, neginf=0.0)
 
 score4 = ranker4.decision_function(scaler4.transform(D_test4))
@@ -1470,12 +1544,12 @@ check_output(4)
 #   popularity-weighted unseen item, using the remaining history as the prefix.
 # 
 # **Final model: full-history BPR + short-term BPR + first-order Markov.**
-# * 3-seed BPR ensemble on the full binary interaction matrix: **0.8798**.
-# * 3-seed BPR ensemble trained only on each user's last 20 interactions: **0.8510** alone, but
+# * 3-seed BPR ensemble on the full binary interaction matrix: **0.8797**.
+# * 3-seed BPR ensemble trained only on each user's last 20 interactions: **0.8507** alone, but
 #   it captures short-term intent and adds signal on top of the full-history model.
 # * First-order Markov chain over consecutive `(last, next)` pairs: **0.6135** alone (30.5%
 #   transition coverage), but it corrects a few BPR errors.
-# * Final blend: `full BPR + 0.3 * recent-20 BPR + 2.0 * Markov-1` -> **0.8852**.
+# * Final blend: `full BPR + 0.3 * recent-20 BPR + 2.0 * Markov-1` -> **0.8851**.
 # 
 # The final models are refit on all training rows and written to `predictions/task_5_predictions.csv`.
 # 
