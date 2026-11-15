@@ -96,6 +96,54 @@ static bias model cannot see. The recipe that works:
 Ablation: without the time / as-of features the same booster scores ~0.9565, i.e. the gain comes
 from the point-in-time features, not from the trees themselves.
 
+### Task 3 feature-stack extension (2026-11-14 experiments; candidate, not yet integrated)
+
+Ported the Task 1 rating-distribution and item-item kNN features into the Task 3 time-aware
+residual model. All training-row features are cross-fitted over five folds; validation features
+use the full fit. The booster still predicts `rating - oof_bias`, and the full-fit bias is added
+back at prediction time.
+
+Seed-67 ablation:
+
+| Task 3 variant | MSE | RMSE |
+|---|---:|---:|
+| time features only | 0.8942 | 0.9456 |
+| + distribution only | 0.8925 | 0.9447 |
+| + kNN only | 0.8840 | 0.9402 |
+| + distribution + kNN | **0.8833** | **0.9399** |
+
+K/lam sweep on seed 67 (`time + distribution + kNN`, depth 4, 200 trees, lr 0.05):
+
+| K | lam=10 | lam=50 | lam=100 |
+|---:|---:|---:|---:|
+| 50 | 0.883649 | 0.883874 | 0.883374 |
+| 100 | 0.884077 | 0.883345 | 0.883233 |
+| 200 | 0.883625 | 0.883776 | 0.883946 |
+
+The surface is flat: every config is within ~0.0008 MSE. Three-seed confirmation of the leading
+configs:
+
+| Config | seed 67 | seed 1234 | seed 999 | mean |
+|---|---:|---:|---:|---:|
+| K=25, lam=50 | 0.882938 | 0.885377 | 0.878525 | **0.882280** |
+| K=25, lam=100 | 0.883421 | 0.884463 | 0.878860 | **0.882248** |
+| K=50, lam=100 | 0.883374 | 0.885063 | 0.879692 | 0.882710 |
+| K=100, lam=100 | 0.883233 | 0.886161 | 0.879916 | 0.883103 |
+
+Conclusions:
+
+- The feature stack improves Task 3 validation MSE by ~1.1-1.2% (0.8942 -> 0.8833 on seed 67,
+  0.8963 -> 0.8862 on seed 1234). The kNN block is the main driver; distribution features add a
+  small amount.
+- `K=25` is the best 3-seed average; `lam=50` and `lam=100` are tied. Use `K=25, lam=50` for
+  consistency with Task 1, or `K=25, lam=100` for the nominal best mean. The choice is inside
+  noise.
+- Deeper/longer XGBoost does not help: depth 5 / 300 trees / lr 0.04 gave 0.8837 vs 0.8833 for
+  depth 4 / 200 / 0.05 on seed 67.
+- This is validation-only. Task 3 test MSE is already much lower than validation (0.7009/0.7776
+  on the leaderboard vs ~0.89 validation), so the leaderboard gain may be smaller.
+- Not yet integrated into the notebook or prediction files.
+
 ## Task 2: interaction prediction (validation accuracy)
 
 The key was getting the validation construction right. The real test pairs have a mean item
@@ -322,12 +370,21 @@ Dead ends:
 
 1. Stacking on out-of-fold predictions (ridge or NNLS over bias, residual MF, item-item kNN).
    The kNN model is already additive on top of the bias, so gains here are likely small.
-2. Task 3: feed SVD factors / predictions into the XGBoost feature set (needs cross-fitted SVD to
-   avoid leakage). The time features already deliver ~0.011 RMSE.
-3. Per-user scaling (`alpha_u`) on top of additive biases.
-4. Ordinal/multiclass model over ratings 0-5, predict the expectation.
-5. Significance-weighted item-item similarity (`sim * n_ij / (n_ij + beta)`) instead of plain
+2. Task 3: time-aware kNN residuals. Use only neighbour ratings before / after the query
+   timestamp, or recency-weight them, and build kNN on the time-aware model residual rather than
+   the static bias residual. The static kNN block already gave ~0.010 MSE; this is the natural
+   next feature to try.
+3. Task 3: temporal support features, e.g. how many of the item's neighbours the user rated in
+   the last 30 / 90 days, and the mean neighbour residual in those windows.
+4. Task 3: cross-fitted residual SVD / FM feature. Lower priority than time-aware kNN because
+   residual SVD alone did not beat the bias in the earlier experiments.
+5. Task 3: per-user scaling (`alpha_u`) on top of additive biases, or an ordinal/multiclass
+   model over ratings 0-5 with expectation decoding.
+6. Significance-weighted item-item similarity (`sim * n_ij / (n_ij + beta)`) instead of plain
    cosine; worth one test if task 1 is revisited.
+7. FM: the best first use is a field-aware FM ranker for Task 4 with user, item, time-bucket,
+   popularity and activity fields. For Task 3, only consider FM as a cross-fitted extra feature
+   after the time-aware kNN experiments.
 
 ## Metric ambiguity
 
