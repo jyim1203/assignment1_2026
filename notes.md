@@ -246,9 +246,9 @@ size-biased 952; 95% of pairs have both items unseen). So the timestamp is real 
 |---|---|
 | Popularity | 0.520 |
 | BPR 5 factors (baseline recipe) | 0.811 |
-| BPR 384 factors, 300 epochs | 0.8819 |
+| BPR 384 factors, 300 epochs | 0.8820 |
 | BPR + local-popularity blend | 0.893 |
-| **Time-aware pairwise ranker** | **0.9246** |
+| **Time-aware pairwise ranker** | **0.9249** |
 
 The baseline BPR scores 0.811 on this split vs the leaderboard 0.8036/0.8007, so the split is
 well calibrated.
@@ -270,7 +270,7 @@ the fold's interactions are positives, each paired with a popularity-weighted un
 BPR is refit on each history (5 models). The ranker is a logistic regression
 (`fit_intercept=False`, `C=2.0`, scale-only standardisation) on positive-minus-negative
 feature differences, trained with both orientations. At prediction time the BPR feature is the
-average of the five fold models, matching the training distribution. Validation **0.9246**.
+average of the five fold models, matching the training distribution. Validation **0.9249**.
 
 Time-local popularity alone: +/-45d 0.7425, exponential `tau=7d` 0.7521, normalised +/-30d
 log-ratio 0.7523. Item-item CF with a time kernel: 0.616 (all history) -> 0.740 (`tau=7d`), but
@@ -281,7 +281,7 @@ Task 4 follow-up experiments:
 
 - More negatives per positive (3 / 5): 0.9212 / 0.9213 vs 0.9215 for one negative. No gain.
 - Markov transition features: 0.9215 -> 0.9232 on seed 67 and 0.9217 -> 0.9252 on seed 1234.
-  Integrated; the final notebook scores **0.9246** with BPR 0.8819.
+  Integrated; the final notebook scores **0.9249** with BPR 0.8820.
 - Item-item similarity to the user's recent items hurt on its own; all temporal features together
   scored 0.9216. XGBoost on the ranker features was worse (0.9204).
 - Recent-window BPR on each user's last 10 / 20 / 50 interactions (128 factors, 200 epochs):
@@ -316,16 +316,18 @@ and pairs it with a popularity-weighted unseen item, using the remaining history
 | BPR 128 factors, 200 epochs | 0.8760 |
 | BPR 384 factors, 300 epochs | 0.8779 |
 | BPR 128/200, 3-seed ensemble | 0.8799 |
-| Recent-20 BPR 128/200, 3-seed ensemble | 0.8505 |
-| **Full BPR + 0.3 * recent-20 + 2.0 * Markov-1 - 0.15 * popularity** | **0.8884** |
+| Recent-20 BPR 128/200, 3-seed ensemble | 0.8510 |
+| SASRec (32 negatives, 3 epochs) | 0.8248 |
+| **Full BPR + 0.3 * recent-20 + 2.0 * Markov-1 - 0.15 * popularity + 0.4 * SASRec** | **0.8960** |
 
 The winning blend uses the 3-seed full-history BPR (128 factors, 200 epochs) as the main score,
 adds a 3-seed BPR trained only on each user's last 20 interactions (short-term intent), a
-first-order Markov term, and a small negative item-popularity correction. The Markov weight is
-large (2.0) but a transition exists for only 30.5% of rows; accuracy is flat for weights 1.5-3.0,
-so the exact value is not critical. The popularity term is standardized log count(item1) minus
-log count(item2), with weight -0.15; it debiases against the popularity-weighted negative.
-Item-item features add nothing on top of BPR.
+first-order Markov term, a small negative item-popularity correction, and a SASRec sequence
+score. The Markov weight is large (2.0) but a transition exists for only 30.5% of rows; accuracy
+is flat for weights 1.5-3.0, so the exact value is not critical. The popularity term is
+standardized log count(item1) minus log count(item2), with weight -0.15; it debiases against the
+popularity-weighted negative. SASRec uses the last 50 items, 32 popularity-weighted unseen
+negatives, and a blend weight of 0.4. Item-item features add nothing on top of BPR.
 
 Task 5 follow-up experiments:
 
@@ -337,11 +339,11 @@ Task 5 follow-up experiments:
   was 0.8854 vs 0.8851 for 3 seeds, so the extra compute is not worth it.
 - Popularity correction: after the BPR + Markov blend, subtracting `0.15 * standardized
   log-popularity difference` raised validation from 0.8851 to 0.8879 on the original negative
-  sample and to 0.8885 on a second negative sample (seed 1234). Integrated; final **0.8884**.
+  sample and to 0.8885 on a second negative sample (seed 1234). Integrated.
 - The negative popularity weight is deliberate: the test negative is popularity-weighted, so
   subtracting a small popularity term favors the less-popular positive item.
 
-Sequence-aware follow-up (not yet integrated):
+Sequence-aware follow-up (integrated):
 
 - Item2vec on user sequences: skip-gram embeddings (128d, window 10, 3 epochs), user vector =
   decayed mean of the last 5 item embeddings. Best validation **0.7714** alone; adding it to the
@@ -352,16 +354,16 @@ Sequence-aware follow-up (not yet integrated):
 - SASRec alone / blend validation by negative count: 4 -> 0.7761 / 0.8923; 16 -> 0.8169 /
   0.8956; 32 -> 0.8296 / 0.8970; 64 -> 0.8289 / 0.8973. The 64-negative run is not worth it:
   it took 1,423s to sample negatives versus about 1s for 32, for only +0.0003.
-- The 32-negative SASRec blend is the current best Task 5 validation result: **0.8970**, about
-  +0.0086 over the integrated 0.8884. It also improved a second negative sample (seed 1234) from
-  0.8895 to 0.8925 at 4 negatives, so the signal is not split-specific.
-- Integration pending: add the 32-negative SASRec training to the notebook, blend at weight
-  around 0.4, then refit on all training rows for the test predictions. Current prediction files
-  are unchanged until that rerun.
+- The 32-negative SASRec blend was **0.8970** in the probe, about +0.0086 over 0.8884. It
+  also improved a second negative sample (seed 1234) from 0.8895 to 0.8925 at 4 negatives, so
+  the signal is not split-specific.
+- Integrated in the notebook with weight 0.4. The fresh notebook run scored SASRec **0.8248**
+  and the final blend **0.8960** (probe 0.8296 / 0.8970); stochastic model init accounts for the
+  small difference. The gain over the previous 0.8884 is still **+0.0076**.
 
 Dead ends: second-order Markov (0.5208, 4.3% coverage); conditional "use Markov when a transition
 exists" (0.8642, worse than BPR because BPR is stronger even on covered rows, 0.9137 vs 0.8731);
-recent-20 BPR alone (0.8505); positive popularity weights hurt; item2vec and item-item last-20 on top of the
+recent-20 BPR alone (0.8510); positive popularity weights hurt; item2vec and item-item last-20 on top of the
 blend (+0.0003, noise). A single 384/300 BPR blended with the same recent/Markov parts scores
 0.8834, below the 128/200 3-seed ensemble, so the ensemble is the better use of compute.
 

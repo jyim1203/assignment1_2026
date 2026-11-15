@@ -18,7 +18,7 @@ I treated each user-item interaction as a binary positive and trained a Bayesian
 Ranking model with 384 latent factors for 300 epochs (learning rate 0.05, L2 0.01). I averaged
 the standardized score differences from three seeds (67, 158, 999) and picked the higher-scoring
 item. The validation split uses popularity-weighted unseen negatives, matching the test
-construction. Validation accuracy was 0.9346 (baseline 0.8716/0.8736).
+construction. Validation accuracy was 0.9347 (baseline 0.8716/0.8736).
 
 Task 3 (rating prediction with timestamp).
 I used the same tuned bias model as task 1 and boosted the residual with XGBoost. Features
@@ -40,17 +40,18 @@ interaction time, item age, gaps to the nearest before/after interaction, item r
 statistics, and first-order Markov features from the user's last five history items (log
 transition count from the last item, transition probability, and recent sum/max). A logistic
 regression on positive-minus-negative feature differences was trained on five disjoint 2% folds,
-each scored with the other 98% as history. Validation accuracy was 0.9246 (baseline
+each scored with the other 98% as history. Validation accuracy was 0.9249 (baseline
 0.8036/0.8007).
 
 Task 5 (next-item interaction).
 The test positive is a held-out future interaction, so I held out each user's last interaction
 for validation and paired it with a popularity-weighted unseen item. The final score blends a
 three-seed BPR model trained on the full history, a three-seed BPR model trained on each user's
-last 20 interactions (short-term intent), and a first-order Markov transition probability from
-the user's last item. I also subtract a small standardized item-popularity term to debias
-against the popularity-weighted negative. The blend weights were selected on validation.
-Validation accuracy was 0.8884 (baseline 0.7837).
+last 20 interactions (short-term intent), a first-order Markov transition probability from
+the user's last item, and a small SASRec sequence model trained on the last five next-item
+targets with 32 popularity-weighted unseen negatives. I also subtract a small standardized
+item-popularity term to debias against the popularity-weighted negative. The blend weights
+were selected on validation. Validation accuracy was 0.8960 (baseline 0.7837).
 
 Task 6 (time-delta prediction).
 The target is the gap from the user's last training interaction to the next one. This boundary

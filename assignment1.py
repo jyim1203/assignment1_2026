@@ -714,7 +714,7 @@ check_output(1)
 # `implicit.bpr.BayesianPersonalizedRanking` on the binary user x item matrix: 384 factors,
 # 300 epochs, learning rate 0.05, regularization 0.01. Each seed's score difference is
 # standardized before averaging, then the higher-scoring item is chosen. Validation accuracy:
-# **0.9346**. The final models are refit on all training rows and written to
+# **0.9347**. The final models are refit on all training rows and written to
 # `predictions/task_2_predictions.csv`.
 # 
 
@@ -1274,7 +1274,7 @@ check_output(3)
 # differences learns the weights. At prediction time the BPR feature is the average of the five
 # fold models.
 # 
-# Validation accuracy: **0.9246** (time-blind 384-factor BPR: 0.8819). The final model is
+# Validation accuracy: **0.9249** (time-blind 384-factor BPR: 0.8820). The final model is
 # written to `predictions/task_4_predictions.csv`.
 # 
 
@@ -1543,16 +1543,18 @@ check_output(4)
 # * Validation therefore holds out each user's last interaction and pairs it with a
 #   popularity-weighted unseen item, using the remaining history as the prefix.
 # 
-# **Final model: full-history BPR + short-term BPR + first-order Markov.**
+# **Final model: full-history BPR + short-term BPR + first-order Markov + SASRec.**
 # * 3-seed BPR ensemble on the full binary interaction matrix: **0.8799**.
-# * 3-seed BPR ensemble trained only on each user's last 20 interactions: **0.8505** alone, but
+# * 3-seed BPR ensemble trained only on each user's last 20 interactions: **0.8510** alone, but
 #   it captures short-term intent and adds signal on top of the full-history model.
 # * First-order Markov chain over consecutive `(last, next)` pairs: **0.6135** alone (30.5%
 #   transition coverage), but it corrects a few BPR errors.
 # * Popularity correction: subtract `0.15 * standardized log popularity difference`; this
 #   debiases against the popularity-weighted negative.
-# * Final blend: `full BPR + 0.3 * recent-20 BPR + 2.0 * Markov-1 - 0.15 * popularity`
-#   -> **0.8884**.
+# * SASRec: 2 transformer layers, 64d, causal self-attention, 32 popularity-weighted unseen
+#   negatives, 3 epochs. It scores **0.8248** alone and adds a complementary sequence signal.
+# * Final blend: `full BPR + 0.3 * recent-20 BPR + 2.0 * Markov-1 - 0.15 * popularity
+#   + 0.4 * SASRec` -> **0.8960**.
 # 
 # The final models are refit on all training rows and written to `predictions/task_5_predictions.csv`.
 # 
@@ -1575,11 +1577,21 @@ print(f"\nuser {u0}: {len(block)} rows, timestamps monotonic = {block['timestamp
 # In[28]:
 
 
-# --- Task 5: full BPR + recent-history BPR + first-order Markov -------------
+# --- Task 5: full BPR + recent-history BPR + Markov + SASRec ----------------
 # Validation: hold out each user's last interaction, pair it with a
 # popularity-weighted unseen item (matches the test construction).
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+torch.set_num_threads(8)
+
 T5_KW = dict(factors=128, iterations=200, learning_rate=0.05, regularization=0.01)
 T5_SEEDS = (67, 158, 999)
+SAS_N_NEG = 32
+SAS_MAXLEN = 50
+SAS_M = 5
+SAS_EPOCHS = 3
 
 
 def bpr_diff_safe(model, u_idx, i_idx, target_df):
@@ -1623,6 +1635,157 @@ def bpr_ensemble_diffs(fit_df, target_df, seeds=T5_SEEDS, **kwargs):
     return np.mean(diffs, axis=0)
 
 
+class SASRec(nn.Module):
+    '''Small causal self-attentive sequence model for next-item ranking.'''
+    def __init__(self, n_items, dim=64, maxlen=50, layers=2, heads=4, dropout=0.15):
+        super().__init__()
+        self.item_emb = nn.Embedding(n_items + 1, dim, padding_idx=0)
+        self.pos_emb = nn.Embedding(maxlen, dim)
+        layer = nn.TransformerEncoderLayer(
+            d_model=dim, nhead=heads, dim_feedforward=dim * 2,
+            dropout=dropout, activation="gelu", batch_first=True, norm_first=True,
+        )
+        self.encoder = nn.TransformerEncoder(layer, num_layers=layers)
+        self.norm = nn.LayerNorm(dim)
+        self.dropout = nn.Dropout(dropout)
+        nn.init.normal_(self.item_emb.weight, std=0.02)
+        nn.init.normal_(self.pos_emb.weight, std=0.02)
+        self.item_emb.weight.data[0].zero_()
+
+    def forward(self, seq):
+        b, length = seq.shape
+        pos = torch.arange(length, device=seq.device).unsqueeze(0).expand(b, length)
+        x = self.dropout(self.item_emb(seq) + self.pos_emb(pos))
+        mask = torch.triu(torch.ones(length, length, device=seq.device, dtype=torch.bool),
+                          diagonal=1)
+        return self.norm(self.encoder(x, mask=mask))
+
+
+def sasrec_prepare(fit_df, seed=67, n_neg=SAS_N_NEG, maxlen=SAS_MAXLEN, m=SAS_M):
+    '''Build next-item samples from the last m positions of each user history.'''
+    rng = np.random.default_rng(seed)
+    torch.manual_seed(seed)
+    item_index = pd.Index(fit_df["item"].unique())
+    item_to_idx = {x: i + 1 for i, x in enumerate(item_index)}
+    n_items = len(item_index)
+    user_seqs = fit_df.groupby("user", sort=False)["item"].agg(list)
+    users = user_seqs.index.to_list()
+    seqs = [[item_to_idx[x] for x in seq] for seq in user_seqs.to_list()]
+    user_pos = {u: i for i, u in enumerate(users)}
+
+    counts = fit_df["item"].value_counts()
+    items_arr = counts.index.to_numpy()
+    probs = counts.to_numpy(dtype=np.float64) / counts.sum()
+    cum = np.cumsum(probs)
+
+    pool_size = max(64, n_neg * 4)
+    pool = np.searchsorted(cum, rng.random((len(seqs), pool_size)))
+    user_negs = []
+    for ui, seq in enumerate(seqs):
+        seen = set(seq)
+        out = []
+        for j in pool[ui]:
+            ci = item_to_idx[items_arr[j]]
+            if ci not in seen:
+                out.append(ci)
+                if len(out) == n_neg:
+                    break
+        while len(out) < n_neg:
+            ci = item_to_idx[items_arr[rng.choice(len(items_arr), p=probs)]]
+            if ci not in seen:
+                out.append(ci)
+        user_negs.append(out)
+
+    X, Xlen, Y, N = [], [], [], []
+    for ui, seq in enumerate(seqs):
+        length = len(seq)
+        for t in range(max(1, length - m), length):
+            pre = seq[max(0, t - maxlen):t]
+            x = np.zeros(maxlen, dtype=np.int32)
+            x[:len(pre)] = pre
+            X.append(x)
+            Xlen.append(len(pre))
+            Y.append(seq[t])
+            N.append(user_negs[ui])
+    return {
+        "item_to_idx": item_to_idx,
+        "n_items": n_items,
+        "seqs": seqs,
+        "user_pos": user_pos,
+        "X": np.asarray(X, dtype=np.int32),
+        "Xlen": np.asarray(Xlen, dtype=np.int32),
+        "Y": np.asarray(Y, dtype=np.int32),
+        "N": np.asarray(N, dtype=np.int32),
+        "maxlen": maxlen,
+    }
+
+
+def sasrec_train(fit_df, seed=67, epochs=SAS_EPOCHS, n_neg=SAS_N_NEG,
+                 maxlen=SAS_MAXLEN, m=SAS_M):
+    prep = sasrec_prepare(fit_df, seed=seed, n_neg=n_neg, maxlen=maxlen, m=m)
+    rng = np.random.default_rng(seed + 1)
+    model = SASRec(prep["n_items"], maxlen=maxlen)
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-5)
+    X, Xlen, Y, N = prep["X"], prep["Xlen"], prep["Y"], prep["N"]
+    n = len(X)
+    print(f"  SASRec: {n:,} samples | {prep['n_items']:,} items")
+    for epoch in range(1, epochs + 1):
+        model.train()
+        perm = rng.permutation(n)
+        total = 0.0
+        t0 = time.time()
+        for a in range(0, n, 512):
+            b = min(a + 512, n)
+            idx = perm[a:b]
+            xb = torch.from_numpy(X[idx]).long()
+            lb = torch.from_numpy(Xlen[idx]).long()
+            yb = torch.from_numpy(Y[idx]).long()
+            nb = torch.from_numpy(N[idx]).long()
+            out = model(xb)
+            last = out[torch.arange(b - a), lb - 1]
+            emb = model.item_emb.weight
+            pos = (last * emb[yb]).sum(-1)
+            neg = torch.einsum("bd,bkd->bk", last, emb[nb])
+            loss = -(F.logsigmoid(pos).mean() + F.logsigmoid(-neg).mean())
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
+            opt.step()
+            total += loss.item() * (b - a)
+        print(f"  SASRec epoch {epoch}: loss {total / n:.4f} ({time.time() - t0:.0f}s)")
+    model.eval()
+    return model, prep
+
+
+def sasrec_score(model, prep, target_df):
+    maxlen = prep["maxlen"]
+    v_users = target_df["user"].map(prep["user_pos"]).to_numpy()
+    if pd.isna(v_users).any():
+        raise ValueError("target user missing from SASRec fit frame")
+    v_users = v_users.astype(int)
+    user_X = np.zeros((len(prep["seqs"]), maxlen), dtype=np.int32)
+    user_L = np.zeros(len(prep["seqs"]), dtype=np.int32)
+    for ui, seq in enumerate(prep["seqs"]):
+        pre = seq[-maxlen:]
+        user_X[ui, :len(pre)] = pre
+        user_L[ui] = len(pre)
+    vX = user_X[v_users]
+    vL = user_L[v_users]
+    c1 = np.array([prep["item_to_idx"].get(x, 0) for x in target_df["item1"]], dtype=np.int32)
+    c2 = np.array([prep["item_to_idx"].get(x, 0) for x in target_df["item2"]], dtype=np.int32)
+    s1 = np.zeros(len(target_df), dtype=np.float32)
+    s2 = np.zeros(len(target_df), dtype=np.float32)
+    with torch.no_grad():
+        for a in range(0, len(target_df), 1024):
+            b = min(a + 1024, len(target_df))
+            out = model(torch.from_numpy(vX[a:b]).long())
+            last = out[torch.arange(b - a), torch.from_numpy(vL[a:b]).long() - 1]
+            emb = model.item_emb.weight
+            s1[a:b] = (last * emb[torch.from_numpy(c1[a:b]).long()]).sum(-1).cpu().numpy()
+            s2[a:b] = (last * emb[torch.from_numpy(c2[a:b]).long()]).sum(-1).cpu().numpy()
+    return s1 - s2
+
+
 t0 = time.time()
 full_raw5 = bpr_ensemble_diffs(hist5, val5, **T5_KW)
 recent5 = hist5.groupby("user", sort=False).tail(20)
@@ -1630,23 +1793,29 @@ rec_raw5 = bpr_ensemble_diffs(recent5, val5, **T5_KW)
 mk_probs5, mk_last5 = markov_tables(hist5)
 mk_raw5 = markov_diff(mk_probs5, mk_last5, val5)
 
+sas_model5, sas_prep5 = sasrec_train(hist5, seed=67)
+sas_raw5 = sasrec_score(sas_model5, sas_prep5, val5)
+del sas_model5, sas_prep5
+
 std_full5 = np.std(full_raw5) + 1e-9
 std_rec5 = np.std(rec_raw5) + 1e-9
 std_mk5 = np.std(mk_raw5) + 1e-9
+std_sas5 = np.std(sas_raw5) + 1e-9
 pop_counts5 = hist5["item"].value_counts()
 pop_raw5 = (np.log1p(val5["item1"].map(pop_counts5).fillna(0.0))
             - np.log1p(val5["item2"].map(pop_counts5).fillna(0.0)))
 std_pop5 = np.std(pop_raw5) + 1e-9
 score5 = (full_raw5 / std_full5 + 0.3 * rec_raw5 / std_rec5
-          + 2.0 * mk_raw5 / std_mk5 - 0.15 * pop_raw5 / std_pop5)
+          + 2.0 * mk_raw5 / std_mk5 - 0.15 * pop_raw5 / std_pop5
+          + 0.4 * sas_raw5 / std_sas5)
 val_pred5 = np.where(score5 >= 0, val5["item1"].to_numpy(), val5["item2"].to_numpy())
 
 for name, d in [("full BPR 3-seed", full_raw5), ("recent-20 BPR 3-seed", rec_raw5),
-                ("Markov-1", mk_raw5)]:
+                ("Markov-1", mk_raw5), ("SASRec", sas_raw5)]:
     acc = accuracy(val5["which"], np.where(d >= 0, val5["item1"], val5["item2"]))
     print(f"task 5 {name}: {acc:.4f}")
 print(f"task 5 blend: {accuracy(val5['which'], val_pred5):.4f} ({time.time() - t0:.0f}s)")
-print("  weights: 1.0*full + 0.3*recent-20 + 2.0*Markov - 0.15*popularity")
+print("  weights: 1.0*full + 0.3*recent-20 + 2.0*Markov - 0.15*popularity + 0.4*SASRec")
 
 
 # In[29]:
@@ -1663,9 +1832,14 @@ pop_counts_full5 = TRAIN[5]["item"].value_counts()
 test_pop_raw5 = (np.log1p(TEST[5]["item1"].map(pop_counts_full5).fillna(0.0))
                  - np.log1p(TEST[5]["item2"].map(pop_counts_full5).fillna(0.0)))
 
+sas_model_full5, sas_prep_full5 = sasrec_train(TRAIN[5], seed=67)
+test_sas_raw5 = sasrec_score(sas_model_full5, sas_prep_full5, TEST[5])
+del sas_model_full5, sas_prep_full5
+
 test_score5 = (test_full_raw5 / std_full5 + 0.3 * test_rec_raw5 / std_rec5
                + 2.0 * test_mk_raw5 / std_mk5
-               - 0.15 * test_pop_raw5 / std_pop5)
+               - 0.15 * test_pop_raw5 / std_pop5
+               + 0.4 * test_sas_raw5 / std_sas5)
 pred5 = np.where(test_score5 >= 0, TEST[5]["item1"].to_numpy(), TEST[5]["item2"].to_numpy())
 print(f"test: picked item1 in {np.mean(pred5 == TEST[5]['item1'].to_numpy()):.3f} of rows "
       f"({time.time() - t0:.0f}s)")
