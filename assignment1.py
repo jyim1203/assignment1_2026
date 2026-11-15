@@ -714,7 +714,7 @@ check_output(1)
 # `implicit.bpr.BayesianPersonalizedRanking` on the binary user x item matrix: 384 factors,
 # 300 epochs, learning rate 0.05, regularization 0.01. Each seed's score difference is
 # standardized before averaging, then the higher-scoring item is chosen. Validation accuracy:
-# **0.9348**. The final models are refit on all training rows and written to
+# **0.9346**. The final models are refit on all training rows and written to
 # `predictions/task_2_predictions.csv`.
 # 
 
@@ -1274,7 +1274,7 @@ check_output(3)
 # differences learns the weights. At prediction time the BPR feature is the average of the five
 # fold models.
 # 
-# Validation accuracy: **0.9245** (time-blind 384-factor BPR: 0.8822). The final model is
+# Validation accuracy: **0.9246** (time-blind 384-factor BPR: 0.8819). The final model is
 # written to `predictions/task_4_predictions.csv`.
 # 
 
@@ -1544,12 +1544,15 @@ check_output(4)
 #   popularity-weighted unseen item, using the remaining history as the prefix.
 # 
 # **Final model: full-history BPR + short-term BPR + first-order Markov.**
-# * 3-seed BPR ensemble on the full binary interaction matrix: **0.8797**.
-# * 3-seed BPR ensemble trained only on each user's last 20 interactions: **0.8507** alone, but
+# * 3-seed BPR ensemble on the full binary interaction matrix: **0.8799**.
+# * 3-seed BPR ensemble trained only on each user's last 20 interactions: **0.8505** alone, but
 #   it captures short-term intent and adds signal on top of the full-history model.
 # * First-order Markov chain over consecutive `(last, next)` pairs: **0.6135** alone (30.5%
 #   transition coverage), but it corrects a few BPR errors.
-# * Final blend: `full BPR + 0.3 * recent-20 BPR + 2.0 * Markov-1` -> **0.8851**.
+# * Popularity correction: subtract `0.15 * standardized log popularity difference`; this
+#   debiases against the popularity-weighted negative.
+# * Final blend: `full BPR + 0.3 * recent-20 BPR + 2.0 * Markov-1 - 0.15 * popularity`
+#   -> **0.8884**.
 # 
 # The final models are refit on all training rows and written to `predictions/task_5_predictions.csv`.
 # 
@@ -1630,7 +1633,12 @@ mk_raw5 = markov_diff(mk_probs5, mk_last5, val5)
 std_full5 = np.std(full_raw5) + 1e-9
 std_rec5 = np.std(rec_raw5) + 1e-9
 std_mk5 = np.std(mk_raw5) + 1e-9
-score5 = full_raw5 / std_full5 + 0.3 * rec_raw5 / std_rec5 + 2.0 * mk_raw5 / std_mk5
+pop_counts5 = hist5["item"].value_counts()
+pop_raw5 = (np.log1p(val5["item1"].map(pop_counts5).fillna(0.0))
+            - np.log1p(val5["item2"].map(pop_counts5).fillna(0.0)))
+std_pop5 = np.std(pop_raw5) + 1e-9
+score5 = (full_raw5 / std_full5 + 0.3 * rec_raw5 / std_rec5
+          + 2.0 * mk_raw5 / std_mk5 - 0.15 * pop_raw5 / std_pop5)
 val_pred5 = np.where(score5 >= 0, val5["item1"].to_numpy(), val5["item2"].to_numpy())
 
 for name, d in [("full BPR 3-seed", full_raw5), ("recent-20 BPR 3-seed", rec_raw5),
@@ -1638,7 +1646,7 @@ for name, d in [("full BPR 3-seed", full_raw5), ("recent-20 BPR 3-seed", rec_raw
     acc = accuracy(val5["which"], np.where(d >= 0, val5["item1"], val5["item2"]))
     print(f"task 5 {name}: {acc:.4f}")
 print(f"task 5 blend: {accuracy(val5['which'], val_pred5):.4f} ({time.time() - t0:.0f}s)")
-print("  weights: 1.0*full + 0.3*recent-20 + 2.0*Markov")
+print("  weights: 1.0*full + 0.3*recent-20 + 2.0*Markov - 0.15*popularity")
 
 
 # In[29]:
@@ -1651,9 +1659,13 @@ recent_full5 = TRAIN[5].groupby("user", sort=False).tail(20)
 test_rec_raw5 = bpr_ensemble_diffs(recent_full5, TEST[5], **T5_KW)
 mk_probs_full5, mk_last_full5 = markov_tables(TRAIN[5])
 test_mk_raw5 = markov_diff(mk_probs_full5, mk_last_full5, TEST[5])
+pop_counts_full5 = TRAIN[5]["item"].value_counts()
+test_pop_raw5 = (np.log1p(TEST[5]["item1"].map(pop_counts_full5).fillna(0.0))
+                 - np.log1p(TEST[5]["item2"].map(pop_counts_full5).fillna(0.0)))
 
 test_score5 = (test_full_raw5 / std_full5 + 0.3 * test_rec_raw5 / std_rec5
-               + 2.0 * test_mk_raw5 / std_mk5)
+               + 2.0 * test_mk_raw5 / std_mk5
+               - 0.15 * test_pop_raw5 / std_pop5)
 pred5 = np.where(test_score5 >= 0, TEST[5]["item1"].to_numpy(), TEST[5]["item2"].to_numpy())
 print(f"test: picked item1 in {np.mean(pred5 == TEST[5]['item1'].to_numpy()):.3f} of rows "
       f"({time.time() - t0:.0f}s)")
