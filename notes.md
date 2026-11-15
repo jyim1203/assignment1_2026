@@ -140,14 +140,14 @@ Conclusions:
   small amount.
 - `K=25` is the best 3-seed average; `lam=50` and `lam=100` are tied. The notebook uses
   `K=25, lam=100` (nominal best mean); `K=25, lam=50` is statistically identical.
-- Final selected booster: depth 4, 300 trees, lr 0.04. The 200-tree / lr 0.05 variant is within
-  0.0002 RMSE. Deeper (depth 5) does not help.
+- Static feature-stack booster: depth 4, 300 trees, lr 0.04. The 200-tree / lr 0.05 variant is
+  within 0.0002 RMSE.
 - This is validation-only. Task 3 test MSE is already much lower than validation (0.7009/0.7776
   on the leaderboard vs ~0.89 validation), so the leaderboard gain may be smaller.
-- Integrated into the notebook: Task 3 predictions were regenerated from `K=25, lam=100`,
-  depth 4 / 300 trees / lr 0.04. Final validation: 0.8831 MSE / 0.9397 RMSE.
+- The static stack was integrated first (0.8831 MSE / 0.9397 RMSE), then extended with time-aware
+  kNN. The time-aware version is the final model below.
 
-### Task 3 time-aware kNN experiment (2026-11-14; promising, not yet integrated)
+### Task 3 time-aware kNN (2026-11-14; integrated)
 
 The static kNN uses all of the user's neighbour ratings, regardless of when they happened. Task 3
 has timestamps, so I added:
@@ -157,8 +157,9 @@ has timestamps, so I added:
 - exponential time-decay weighted kNN at tau = 30 / 90 / 365 days;
 - support counts and similarity mass for each block.
 
-Same cross-fitting setup, `K=25`, `lam=100`, final booster depth 4 / 300 trees / lr 0.04.
-Seed-67 ablation:
+Same cross-fitting setup, `K=25`, `lam=100`. The ablation below uses depth 4 / 300 trees / lr
+0.04; the final notebook selects depth 5 / 300 trees / lr 0.04 and scores **0.8739 MSE / 0.9348
+RMSE** on seed 67. Seed-67 ablation:
 
 | Task 3 feature set | MSE | RMSE |
 |---|---:|---:|
@@ -176,8 +177,9 @@ Seed confirmation (static -> all time-aware):
 | 999 | 0.8795 | 0.8715 |
 
 Average: ~0.8824 -> 0.8737 MSE, about **1.0% relative MSE** improvement. The decay block is the
-main gain; before / after alone adds less. This is validation-only and not yet integrated into
-the notebook or prediction files.
+main gain; before / after alone adds less. Integrated into the notebook: Task 3 predictions were
+regenerated with the full time-aware kNN block. Final validation on seed 67 is **0.8739 MSE /
+0.9348 RMSE** (seed 1234: 0.8753 / 0.9356; seed 999: 0.8715 / 0.9335).
 
 ## Task 2: interaction prediction (validation accuracy)
 
@@ -233,7 +235,7 @@ size-biased 952; 95% of pairs have both items unseen). So the timestamp is real 
 | BPR 5 factors (baseline recipe) | 0.811 |
 | BPR 384 factors, 300 epochs | 0.8818 |
 | BPR + local-popularity blend | 0.893 |
-| **Time-aware pairwise ranker** | **0.9215** |
+| **Time-aware pairwise ranker** | **0.9213** |
 
 The baseline BPR scores 0.811 on this split vs the leaderboard 0.8036/0.8007, so the split is
 well calibrated.
@@ -253,7 +255,7 @@ the fold's interactions are positives, each paired with a popularity-weighted un
 BPR is refit on each history (5 models). The ranker is a logistic regression
 (`fit_intercept=False`, `C=1.0`, scale-only standardisation) on positive-minus-negative
 feature differences, trained with both orientations. At prediction time the BPR feature is the
-average of the five fold models, matching the training distribution. Validation **0.9215**.
+average of the five fold models, matching the training distribution. Validation **0.9213**.
 
 Time-local popularity alone: +/-45d 0.7425, exponential `tau=7d` 0.7521, normalised +/-30d
 log-ratio 0.7523. Item-item CF with a time kernel: 0.616 (all history) -> 0.740 (`tau=7d`), but
@@ -286,9 +288,9 @@ and pairs it with a popularity-weighted unseen item, using the remaining history
 | BPR 5 factors (baseline recipe) | 0.8320 |
 | BPR 128 factors, 200 epochs | 0.8760 |
 | BPR 384 factors, 300 epochs | 0.8779 |
-| BPR 128/200, 3-seed ensemble | 0.8797 |
+| BPR 128/200, 3-seed ensemble | 0.8798 |
 | Recent-20 BPR 128/200, 3-seed ensemble | 0.8510 |
-| **Full BPR + 0.3 * recent-20 + 2.0 * Markov-1** | **0.8850** |
+| **Full BPR + 0.3 * recent-20 + 2.0 * Markov-1** | **0.8852** |
 
 The winning blend uses the 3-seed full-history BPR (128 factors, 200 epochs) as the main score,
 adds a 3-seed BPR trained only on each user's last 20 interactions (short-term intent), and a
@@ -405,19 +407,17 @@ Dead ends:
 
 1. Stacking on out-of-fold predictions (ridge or NNLS over bias, residual MF, item-item kNN).
    The kNN model is already additive on top of the bias, so gains here are likely small.
-2. Task 3: integrate the time-aware kNN block (before / after + decay) into the notebook and
-   regenerate predictions. The validation experiment gave ~1.0% MSE; see above.
-3. Task 3: build kNN on the residual of the time-aware model rather than the static bias
-   residual. The time-aware kNN block already uses timestamps, so this is the next variant.
-4. Task 3: temporal support features, e.g. how many of the item's neighbours the user rated in
+2. Task 3: build kNN on the residual of the time-aware model rather than the static bias
+   residual. The time-aware kNN block is already integrated; this is the next variant.
+3. Task 3: temporal support features, e.g. how many of the item's neighbours the user rated in
    the last 30 / 90 days, and the mean neighbour residual in those windows.
-5. Task 3: cross-fitted residual SVD / FM feature. Lower priority than time-aware kNN because
+4. Task 3: cross-fitted residual SVD / FM feature. Lower priority than time-aware kNN because
    residual SVD alone did not beat the bias in the earlier experiments.
-6. Task 3: per-user scaling (`alpha_u`) on top of additive biases, or an ordinal/multiclass
+5. Task 3: per-user scaling (`alpha_u`) on top of additive biases, or an ordinal/multiclass
    model over ratings 0-5 with expectation decoding.
-7. Significance-weighted item-item similarity (`sim * n_ij / (n_ij + beta)`) instead of plain
+6. Significance-weighted item-item similarity (`sim * n_ij / (n_ij + beta)`) instead of plain
    cosine; worth one test if task 1 is revisited.
-8. FM: the best first use is a field-aware FM ranker for Task 4 with user, item, time-bucket,
+7. FM: the best first use is a field-aware FM ranker for Task 4 with user, item, time-bucket,
    popularity and activity fields. For Task 3, only consider FM as a cross-fitted extra feature
    after the time-aware kNN experiments.
 

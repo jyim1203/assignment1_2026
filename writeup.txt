@@ -18,7 +18,7 @@ I treated each user-item interaction as a binary positive and trained a Bayesian
 Ranking model with 384 latent factors for 300 epochs (learning rate 0.05, L2 0.01). I averaged
 the standardized score differences from three seeds (67, 158, 999) and picked the higher-scoring
 item. The validation split uses popularity-weighted unseen negatives, matching the test
-construction. Validation accuracy was 0.9349 (baseline 0.8716/0.8736).
+construction. Validation accuracy was 0.9347 (baseline 0.8716/0.8736).
 
 Task 3 (rating prediction with timestamp).
 I used the same tuned bias model as task 1 and boosted the residual with XGBoost. Features
@@ -26,16 +26,19 @@ include user/item statistics, relative time, and point-in-time user/item history
 standard deviations, last rating, days since last rating, and 7/30-day activity) computed
 strictly before/after the target timestamp to avoid leakage. I also ported the task 1 feature
 stack: user/item rating-distribution features and item-item kNN residual/support features, both
-cross-fitted over five folds. Validation MSE was 0.8831 (RMSE 0.9397), down from 0.8942 for the
-time-only model (baseline 0.9820/0.9582). A second split (seed 1234) gave 0.8862 MSE (0.9414
-RMSE). The kNN block is the main driver; distribution features add a small amount.
+cross-fitted over five folds. The kNN block is time-aware: it computes separate residuals from
+only ratings before the query timestamp, only ratings after it, their drift, and exponentially
+decayed residuals at 30/90/365-day scales. Validation MSE was 0.8739 (RMSE 0.9348), down from
+0.8942 for the time-only model and 0.8831 for the static feature stack (baseline 0.9820/0.9582).
+Seeds 1234 and 999 confirmed the gain at 0.8753 and 0.8715 MSE. The decayed kNN block is the main
+new signal.
 
 Task 4 (interaction prediction with timestamp).
 I trained a BPR model on the binary interaction matrix and added a time-aware pairwise ranker.
 For each candidate pair I computed the BPR affinity, global and local popularity around the
 interaction time, item age, gaps to the nearest before/after interaction, and item rating
 statistics. A logistic regression on positive-minus-negative feature differences was trained on
-five disjoint 2% folds, each scored with the other 98% as history. Validation accuracy was 0.9215
+five disjoint 2% folds, each scored with the other 98% as history. Validation accuracy was 0.9213
 (baseline 0.8036/0.8007).
 
 Task 5 (next-item interaction).
@@ -44,7 +47,7 @@ for validation and paired it with a popularity-weighted unseen item. The final s
 three-seed BPR model trained on the full history, a three-seed BPR model trained on each user's
 last 20 interactions (short-term intent), and a first-order Markov transition probability from
 the user's last item. The blend weights were selected on validation. Validation accuracy was
-0.8850 (baseline 0.7837).
+0.8852 (baseline 0.7837).
 
 Task 6 (time-delta prediction).
 The target is the gap from the user's last training interaction to the next one. This boundary

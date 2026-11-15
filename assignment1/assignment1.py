@@ -714,7 +714,7 @@ check_output(1)
 # `implicit.bpr.BayesianPersonalizedRanking` on the binary user x item matrix: 384 factors,
 # 300 epochs, learning rate 0.05, regularization 0.01. Each seed's score difference is
 # standardized before averaging, then the higher-scoring item is chosen. Validation accuracy:
-# **0.9349**. The final models are refit on all training rows and written to
+# **0.9347**. The final models are refit on all training rows and written to
 # `predictions/task_2_predictions.csv`.
 # 
 
@@ -866,18 +866,22 @@ print(f"best bias: lam_u={best_bias_3[0]}, lam_i={best_bias_3[1]}, "
 # * user/item rating-distribution features (low-rating fraction and rating-class
 #   proportions);
 # * item-item kNN residual estimates and support features (`knn_est`, `knn_den`,
-#   `knn_n`, `knn_max`, `knn_mean`, and `bias + 0.6 * knn_est`).
+#   `knn_n`, `knn_max`, `knn_mean`, and `bias + 0.6 * knn_est`);
+# * time-aware kNN features: before-only and after-only residuals, before-minus-
+#   after drift, and exponentially decayed residuals at 30 / 90 / 365-day scales.
 # 
 # Bias and kNN features are **cross-fitted** over five folds for every training
 # row, so no row is scored by a model that saw its rating. Validation/test
 # features use the full fit. The booster still predicts the bias residual and
 # adds the full-fit bias back at prediction time.
 # 
-# Validation: bias 0.9569 RMSE -> time features 0.9456 -> feature stack **0.9397
-# RMSE (0.8831 MSE)**. A second split (seed 1234) confirmed the gain at **0.9414
-# RMSE (0.8862 MSE)**. The kNN block is the main driver; distribution features add
-# a small amount. Selected config: depth 4, 300 trees, lr 0.04 (the 200-tree
-# variant is within 0.0002 RMSE).
+# Validation: bias 0.9569 RMSE -> time features 0.9456 -> static distribution +
+# kNN 0.9397 -> time-aware kNN **0.9348 RMSE (0.8739 MSE)**. The time-aware block
+# uses only neighbour ratings before / after the query timestamp, a
+# before-minus-after drift, and exponential decay weights at 30 / 90 / 365-day
+# scales. Seeds 1234 and 999 confirm the gain (**0.8753** and **0.8715** MSE).
+# The decay block is the main new signal. Selected config: depth 5, 300 trees,
+# lr 0.04.
 # 
 
 # In[21]:
@@ -1009,21 +1013,113 @@ def make_feature_builder(fit_df, lam=5.0):
 # In[22]:
 
 
-# --- Task 3: time-aware features + distribution + item-item kNN ------------
+# --- Task 3: time-aware features + distribution + time-aware kNN ------------
 import scipy.sparse as sp
 from implicit.nearest_neighbours import all_pairs_knn
 from xgboost import XGBRegressor
 
 T3_KNN_K, T3_KNN_LAM, T3_KNN_W = 25, 100.0, 0.6
+T3_TAUS = (30.0, 90.0, 365.0)
+T3_KNN_COLS = [
+    "knn_est", "knn_den", "knn_n", "knn_max", "knn_mean",
+    "knn_before_est", "knn_before_den", "knn_before_n",
+    "knn_after_est", "knn_after_den", "knn_after_n",
+    "knn_drift",
+    "knnd30_est", "knnd30_den",
+    "knnd90_est", "knnd90_den",
+    "knnd365_est", "knnd365_den",
+]
+
+
+def t3_time_knn_features(fit_df, target_df, bias_model,
+                         K=T3_KNN_K, lam=T3_KNN_LAM):
+    """Static item-item kNN plus before/after/decayed versions."""
+    users = fit_df["user"].unique()
+    items = fit_df["item"].unique()
+    u_idx = {u: k for k, u in enumerate(users)}
+    i_idx = {it: k for k, it in enumerate(items)}
+    B = sp.csr_matrix(
+        (np.ones(len(fit_df)), (fit_df["user"].map(u_idx),
+                                fit_df["item"].map(i_idx))),
+        shape=(len(users), len(items)),
+    )
+    S = all_pairs_knn(B, K=K, show_progress=False).tocsr()
+    resid = fit_df["rating"].to_numpy(dtype=float) - predict_bias(bias_model, fit_df)
+    tmp = fit_df[["user", "item", "timestamp"]].copy()
+    tmp["r"] = resid
+    ur = {
+        u: dict(zip(g["item"], zip(g["r"], g["timestamp"])))
+        for u, g in tmp.groupby("user", sort=False)
+    }
+    ptr, ind, dat = S.indptr, S.indices, S.data
+    n_rows = len(target_df)
+    out = {c: np.zeros(n_rows) for c in T3_KNN_COLS}
+    target_users = target_df["user"].to_numpy()
+    target_items = target_df["item"].to_numpy()
+    target_ts = target_df["timestamp"].to_numpy(dtype=np.int64)
+
+    for n, (u, i, t) in enumerate(zip(target_users, target_items, target_ts)):
+        k = i_idx.get(i)
+        dct = ur.get(u)
+        if k is None or dct is None:
+            continue
+        num = den = nn = mx = 0.0
+        bnum = bden = bnn = 0.0
+        anum = aden = ann = 0.0
+        dnum = [0.0, 0.0, 0.0]
+        dden = [0.0, 0.0, 0.0]
+        for p in range(ptr[k], ptr[k + 1]):
+            j = items[ind[p]]
+            if j == i:
+                continue
+            item_data = dct.get(j)
+            if item_data is None:
+                continue
+            rj, tj = item_data
+            s = dat[p]
+            as_ = abs(s)
+            num += s * rj
+            den += as_
+            nn += 1
+            mx = max(mx, as_)
+            dt_days = (tj - t) / DAY
+            if dt_days < 0:
+                bnum += s * rj
+                bden += as_
+                bnn += 1
+            elif dt_days > 0:
+                anum += s * rj
+                aden += as_
+                ann += 1
+            adt = abs(dt_days)
+            for q, tau in enumerate(T3_TAUS):
+                w = np.exp(-adt / tau)
+                dnum[q] += s * rj * w
+                dden[q] += as_ * w
+        out["knn_est"][n] = num / (den + lam)
+        out["knn_den"][n] = den
+        out["knn_n"][n] = nn
+        out["knn_max"][n] = mx
+        out["knn_mean"][n] = den / nn if nn else 0.0
+        out["knn_before_est"][n] = bnum / (bden + lam)
+        out["knn_before_den"][n] = bden
+        out["knn_before_n"][n] = bnn
+        out["knn_after_est"][n] = anum / (aden + lam)
+        out["knn_after_den"][n] = aden
+        out["knn_after_n"][n] = ann
+        out["knn_drift"][n] = out["knn_before_est"][n] - out["knn_after_est"][n]
+        for q, name in enumerate(("30", "90", "365")):
+            out[f"knnd{name}_est"][n] = dnum[q] / (dden[q] + lam)
+            out[f"knnd{name}_den"][n] = dden[q]
+    return pd.DataFrame(out)
 
 
 def t3_oof_knn(fit_df, k=5, K=T3_KNN_K, lam=T3_KNN_LAM):
-    """Cross-fitted bias predictions and item-item kNN features."""
+    """Cross-fitted bias predictions and time-aware kNN features."""
     rng = np.random.default_rng(SEED)
     folds = np.array_split(rng.permutation(len(fit_df)), k)
     bias_oof = np.zeros(len(fit_df))
-    cols = ["knn_est", "knn_den", "knn_n", "knn_max", "knn_mean"]
-    knn_oof = np.zeros((len(fit_df), len(cols)))
+    knn_oof = np.zeros((len(fit_df), len(T3_KNN_COLS)))
     for j, idx in enumerate(folds):
         rest = np.concatenate([folds[m] for m in range(k) if m != j])
         sub = fit_df.iloc[rest]
@@ -1032,8 +1128,10 @@ def t3_oof_knn(fit_df, k=5, K=T3_KNN_K, lam=T3_KNN_LAM):
               flush=True)
         m = fit_bias_model(sub, best_bias_3[0], best_bias_3[1], n_iters=4)
         bias_oof[idx] = predict_bias(m, target)
-        knn_oof[idx] = t1_knn_features(sub, target, m, K=K, lam=lam).to_numpy()
-    return bias_oof, pd.DataFrame(knn_oof, columns=cols)
+        knn_oof[idx] = t3_time_knn_features(
+            sub, target, m, K=K, lam=lam
+        ).to_numpy()
+    return bias_oof, pd.DataFrame(knn_oof, columns=T3_KNN_COLS)
 
 
 def t3_knn_block(bias_pred, knn):
@@ -1063,7 +1161,8 @@ X3_time_val = build3(val3)
 print(f"time features {X3_time_train.shape[1]} columns, built in "
       f"{time.time() - t0:.0f}s")
 
-knn_val = t1_knn_features(fit3, val3, bias_fit3, K=T3_KNN_K, lam=T3_KNN_LAM)
+knn_val = t3_time_knn_features(fit3, val3, bias_fit3,
+                               K=T3_KNN_K, lam=T3_KNN_LAM)
 X3_train = pd.concat(
     [X3_time_train, X3_dist_train, t3_knn_block(oof3, knn_oof3)], axis=1
 )
@@ -1103,11 +1202,11 @@ print(f"best xgb: depth={best_xgb_3[0]}, trees={best_xgb_3[1]}, "
 bias_rmse_3 = bias_grid_3[best_bias_3]
 xgb_rmse_3 = xgb_grid_3[best_xgb_3]
 print(f"task 3 validation: bias {bias_rmse_3:.4f} | xgb {xgb_rmse_3:.4f}")
-print(f"-> using time + distribution + kNN feature stack "
+print(f"-> using time + distribution + time-aware kNN feature stack "
       f"(depth={best_xgb_3[0]}, trees={best_xgb_3[1]}, lr={best_xgb_3[2]})")
 
 # Refit on all training rows. Every training row gets an honest cross-fitted
-# bias and kNN margin, and the test features use the full training history.
+# bias and time-aware kNN margin, and the test features use full history.
 full_bias_3 = fit_bias_model(TRAIN[3], best_bias_3[0], best_bias_3[1], n_iters=4)
 full_oof_3, full_knn_oof_3 = t3_oof_knn(TRAIN[3])
 ua3_full = t1_build_stats(TRAIN[3], "user", "u")
@@ -1128,7 +1227,7 @@ bias_test3 = predict_bias(full_bias_3, TEST[3])
 X3_dist_test = t1_static_features(
     TEST[3], ua3_full, ia3_full, bias_test3
 ).add_prefix("dist_")
-knn_test = t1_knn_features(
+knn_test = t3_time_knn_features(
     TRAIN[3], TEST[3], full_bias_3, K=T3_KNN_K, lam=T3_KNN_LAM
 )
 X3_test = pd.concat(
@@ -1173,7 +1272,7 @@ check_output(3)
 # differences learns the weights. At prediction time the BPR feature is the average of the five
 # fold models.
 # 
-# Validation accuracy: **0.9215** (time-blind 384-factor BPR: 0.8818). The final model is
+# Validation accuracy: **0.9213** (time-blind 384-factor BPR: 0.8818). The final model is
 # written to `predictions/task_4_predictions.csv`.
 # 
 
@@ -1371,12 +1470,12 @@ check_output(4)
 #   popularity-weighted unseen item, using the remaining history as the prefix.
 # 
 # **Final model: full-history BPR + short-term BPR + first-order Markov.**
-# * 3-seed BPR ensemble on the full binary interaction matrix: **0.8797**.
+# * 3-seed BPR ensemble on the full binary interaction matrix: **0.8798**.
 # * 3-seed BPR ensemble trained only on each user's last 20 interactions: **0.8510** alone, but
 #   it captures short-term intent and adds signal on top of the full-history model.
 # * First-order Markov chain over consecutive `(last, next)` pairs: **0.6135** alone (30.5%
 #   transition coverage), but it corrects a few BPR errors.
-# * Final blend: `full BPR + 0.3 * recent-20 BPR + 2.0 * Markov-1` -> **0.8850**.
+# * Final blend: `full BPR + 0.3 * recent-20 BPR + 2.0 * Markov-1` -> **0.8852**.
 # 
 # The final models are refit on all training rows and written to `predictions/task_5_predictions.csv`.
 # 
