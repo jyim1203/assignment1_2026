@@ -147,6 +147,38 @@ Conclusions:
 - Integrated into the notebook: Task 3 predictions were regenerated from `K=25, lam=100`,
   depth 4 / 300 trees / lr 0.04. Final validation: 0.8831 MSE / 0.9397 RMSE.
 
+### Task 3 time-aware kNN experiment (2026-11-14; promising, not yet integrated)
+
+The static kNN uses all of the user's neighbour ratings, regardless of when they happened. Task 3
+has timestamps, so I added:
+
+- neighbour residual using only ratings before / after the query timestamp
+  (`before_est`, `after_est`, `drift`);
+- exponential time-decay weighted kNN at tau = 30 / 90 / 365 days;
+- support counts and similarity mass for each block.
+
+Same cross-fitting setup, `K=25`, `lam=100`, final booster depth 4 / 300 trees / lr 0.04.
+Seed-67 ablation:
+
+| Task 3 feature set | MSE | RMSE |
+|---|---:|---:|
+| static kNN | 0.8831 | 0.9397 |
+| + before / after | 0.8813 | 0.9388 |
+| + decay | 0.8750 | 0.9354 |
+| + all time-aware blocks | **0.8742** | **0.9350** |
+
+Seed confirmation (static -> all time-aware):
+
+| Seed | static | all time-aware |
+|---:|---:|---:|
+| 67 | 0.8831 | 0.8742 |
+| 1234 | 0.8845 | 0.8753 |
+| 999 | 0.8795 | 0.8715 |
+
+Average: ~0.8824 -> 0.8737 MSE, about **1.0% relative MSE** improvement. The decay block is the
+main gain; before / after alone adds less. This is validation-only and not yet integrated into
+the notebook or prediction files.
+
 ## Task 2: interaction prediction (validation accuracy)
 
 The key was getting the validation construction right. The real test pairs have a mean item
@@ -373,19 +405,19 @@ Dead ends:
 
 1. Stacking on out-of-fold predictions (ridge or NNLS over bias, residual MF, item-item kNN).
    The kNN model is already additive on top of the bias, so gains here are likely small.
-2. Task 3: time-aware kNN residuals. Use only neighbour ratings before / after the query
-   timestamp, or recency-weight them, and build kNN on the time-aware model residual rather than
-   the static bias residual. The static kNN block already gave ~0.010 MSE; this is the natural
-   next feature to try.
-3. Task 3: temporal support features, e.g. how many of the item's neighbours the user rated in
+2. Task 3: integrate the time-aware kNN block (before / after + decay) into the notebook and
+   regenerate predictions. The validation experiment gave ~1.0% MSE; see above.
+3. Task 3: build kNN on the residual of the time-aware model rather than the static bias
+   residual. The time-aware kNN block already uses timestamps, so this is the next variant.
+4. Task 3: temporal support features, e.g. how many of the item's neighbours the user rated in
    the last 30 / 90 days, and the mean neighbour residual in those windows.
-4. Task 3: cross-fitted residual SVD / FM feature. Lower priority than time-aware kNN because
+5. Task 3: cross-fitted residual SVD / FM feature. Lower priority than time-aware kNN because
    residual SVD alone did not beat the bias in the earlier experiments.
-5. Task 3: per-user scaling (`alpha_u`) on top of additive biases, or an ordinal/multiclass
+6. Task 3: per-user scaling (`alpha_u`) on top of additive biases, or an ordinal/multiclass
    model over ratings 0-5 with expectation decoding.
-6. Significance-weighted item-item similarity (`sim * n_ij / (n_ij + beta)`) instead of plain
+7. Significance-weighted item-item similarity (`sim * n_ij / (n_ij + beta)`) instead of plain
    cosine; worth one test if task 1 is revisited.
-7. FM: the best first use is a field-aware FM ranker for Task 4 with user, item, time-bucket,
+8. FM: the best first use is a field-aware FM ranker for Task 4 with user, item, time-bucket,
    popularity and activity fields. For Task 3, only consider FM as a cross-fitted extra feature
    after the time-aware kNN experiments.
 
