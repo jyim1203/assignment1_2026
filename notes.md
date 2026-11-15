@@ -284,6 +284,10 @@ Task 4 follow-up experiments:
   Integrated; the final notebook scores **0.9245** with BPR 0.8822.
 - Item-item similarity to the user's recent items hurt on its own; all temporal features together
   scored 0.9216. XGBoost on the ranker features was worse (0.9204).
+- Recent-window BPR on each user's last 10 / 20 / 50 interactions (128 factors, 200 epochs):
+  seed 67 base+markov 0.9232 -> 0.9248 with N=20 (all three 0.9249); seed 1234 0.9256 ->
+  0.9261. The gain is small and inconsistent, so it was not integrated. It also costs five
+  extra BPR fits per prediction.
 
 Task 4 gotchas:
 
