@@ -1265,8 +1265,10 @@ check_output(3)
 #   kernel with a 7-day scale, and a normalised +/-30-day log-ratio;
 # * the item's age at `t` and the gap to its nearest interaction before / after `t`;
 # * the item's mean and standard deviation of ratings;
-# * first-order Markov features from the user's last five history items to the candidate:
-#   log transition count from the last item, transition probability, and recent sum/max.
+# * bidirectional Markov features from up to five items before and after `t`: backward
+#   transition count/probability, forward candidate-to-next transition count/probability,
+#   bidirectional sums, reverse transition, and candidate out-degree. The timestamp is a random
+#   holdout, so interactions after `t` are legitimate context.
 # 
 # The ranker is trained on pairs generated from five disjoint 2% folds: for each fold the other
 # 98% is the history, the fold's interactions are positives, and each positive is paired with a
@@ -1274,11 +1276,11 @@ check_output(3)
 # differences learns the weights. At prediction time the BPR feature is the average of the five
 # fold models.
 # 
-# Validation accuracy: **0.9249** (time-blind 384-factor BPR: 0.8820). The final model is
+# Validation accuracy: **0.9266** (time-blind 384-factor BPR: 0.8817). The final model is
 # written to `predictions/task_4_predictions.csv`.
 # 
 
-# In[24]:
+# In[11]:
 
 
 D, T = TRAIN[4], TEST[4]
@@ -1287,7 +1289,7 @@ print(T.head(3), "\n")
 print(f"train {len(D):,} rows | test {len(T):,} rows")
 
 
-# In[25]:
+# In[12]:
 
 
 # --- Task 4: time-aware pairwise ranker on top of BPR ----------------------
@@ -1300,8 +1302,13 @@ DAY = 86400.0
 BPR4_KW = dict(factors=384, iterations=300, learning_rate=0.05, regularization=0.01)
 FEATS4 = ["global_log", "lp45", "exp7", "lp30_lr", "age_before", "age_after",
           "gap_before", "gap_after", "item_mean", "item_std"]
-MARKOV_COLS = ["markov_last_log", "markov_last_prob",
-               "markov_recent_sum", "markov_recent_max"]
+MARKOV_COLS = ["markov_prev_log", "markov_prev_prob",
+               "markov_prev_recent_sum", "markov_prev_recent_max",
+               "markov_fwd_last_log", "markov_fwd_last_prob",
+               "markov_fwd_recent_sum", "markov_fwd_recent_max",
+               "markov_both_log", "markov_both_min", "markov_both_max",
+               "markov_rev_last_log", "markov_rev_last_prob",
+               "markov_out_log"]
 
 
 def bpr_score(model, u_idx, i_idx, users, items):
@@ -1425,6 +1432,58 @@ def markov_diff(pos_items, neg_items, users, ts, seq, pair, out):
     return out_arr
 
 
+
+
+def markov_bidir_features(cand, user, t, seq, pair, out):
+    '''Markov evidence from the items before and after t, for one candidate.'''
+    ts, items = seq.get(user, (None, None))
+    if ts is None:
+        return [0.0] * 14
+    k = int(np.searchsorted(ts, t, side="left"))
+    prev_items = items[max(0, k - 5):k]
+    next_items = items[k:k + 5]
+    prev_counts = [pair.get((it, cand), 0) for it in prev_items]
+    fwd_counts = [pair.get((cand, it), 0) for it in next_items]
+    rev_counts = [pair.get((it, cand), 0) for it in next_items]
+
+    cnt_prev = prev_counts[-1] if len(prev_counts) else 0
+    cnt_fwd = fwd_counts[0] if len(fwd_counts) else 0
+    cnt_rev = rev_counts[0] if len(rev_counts) else 0
+    out_c = out.get(cand, 0)
+    prev_item = prev_items[-1] if len(prev_items) else None
+    next_item = next_items[0] if len(next_items) else None
+    prev_den = out.get(prev_item, 0) if prev_item is not None else 0
+    next_den = out.get(next_item, 0) if next_item is not None else 0
+    both = cnt_prev + cnt_fwd
+    return [
+        float(np.log1p(cnt_prev)),
+        float(cnt_prev / (prev_den + 1.0)),
+        float(np.log1p(sum(prev_counts))),
+        float(np.log1p(max(prev_counts) if prev_counts else 0)),
+        float(np.log1p(cnt_fwd)),
+        float(cnt_fwd / (out_c + 1.0)),
+        float(np.log1p(sum(fwd_counts))),
+        float(np.log1p(max(fwd_counts) if fwd_counts else 0)),
+        float(np.log1p(both)),
+        float(min(np.log1p(cnt_prev), np.log1p(cnt_fwd))),
+        float(max(np.log1p(cnt_prev), np.log1p(cnt_fwd))),
+        float(np.log1p(cnt_rev)),
+        float(cnt_rev / (next_den + 1.0)),
+        float(np.log1p(out_c)),
+    ]
+
+
+def markov_bidir_diff(pos_items, neg_items, users, ts, seq, pair, out):
+    out_arr = np.empty((len(pos_items), len(MARKOV_COLS)))
+    for n in range(len(pos_items)):
+        t = int(ts[n])
+        u = users[n]
+        fp = markov_bidir_features(pos_items[n], u, t, seq, pair, out)
+        fn = markov_bidir_features(neg_items[n], u, t, seq, pair, out)
+        out_arr[n] = np.asarray(fp) - np.asarray(fn)
+    return out_arr
+
+
 # Five disjoint 2% folds; each pair is scored by a model that never saw its fold.
 rng4 = np.random.default_rng(SEED)
 perm4 = rng4.permutation(len(fit4))
@@ -1463,7 +1522,7 @@ for k, idx in enumerate(folds4):
              - bpr_score(model, u_idx, i_idx, pos["user"], neg))
     d_time = time_diff(pos["item"].to_numpy(), neg,
                        pos["timestamp"].to_numpy(dtype=np.int64), tab)
-    d_markov = markov_diff(pos["item"].to_numpy(), neg, pos["user"].to_numpy(),
+    d_markov = markov_bidir_diff(pos["item"].to_numpy(), neg, pos["user"].to_numpy(),
                            pos["timestamp"].to_numpy(dtype=np.int64),
                            seq_m, pair_m, out_m)
     D4_parts.append(np.column_stack([d_bpr, d_time, d_markov]))
@@ -1486,7 +1545,7 @@ F1_val4 = np.array([item_features(i, t, tab4) for i, t in
 F2_val4 = np.array([item_features(i, t, tab4) for i, t in
                     zip(val4["item2"], val4["timestamp"])])
 d_bpr_val4 = np.mean([bpr_diff(m, ui, ii, val4) for m, ui, ii in fold_models4], axis=0)
-d_markov_val4 = markov_diff(val4["item1"].to_numpy(), val4["item2"].to_numpy(),
+d_markov_val4 = markov_bidir_diff(val4["item1"].to_numpy(), val4["item2"].to_numpy(),
                             val4["user"].to_numpy(),
                             val4["timestamp"].to_numpy(dtype=np.int64),
                             seq_val4, pair_val4, out_val4)
@@ -1501,7 +1560,7 @@ bpr_acc4 = accuracy(val4["which"],
 print(f"task 4 validation: BPR {bpr_acc4:.4f} | time-aware ranker {acc4:.4f}")
 
 
-# In[26]:
+# In[13]:
 
 
 # ---- final predictions ----------------------------------------------------
@@ -1515,7 +1574,7 @@ F1_test4 = np.array([item_features(i, t, tab_full4) for i, t in
 F2_test4 = np.array([item_features(i, t, tab_full4) for i, t in
                      zip(TEST[4]["item2"], TEST[4]["timestamp"])])
 d_bpr_test4 = np.mean([bpr_diff(m, ui, ii, TEST[4]) for m, ui, ii in fold_models4], axis=0)
-d_markov_test4 = markov_diff(TEST[4]["item1"].to_numpy(), TEST[4]["item2"].to_numpy(),
+d_markov_test4 = markov_bidir_diff(TEST[4]["item1"].to_numpy(), TEST[4]["item2"].to_numpy(),
                              TEST[4]["user"].to_numpy(),
                              TEST[4]["timestamp"].to_numpy(dtype=np.int64),
                              seq_full4, pair_full4, out_full4)

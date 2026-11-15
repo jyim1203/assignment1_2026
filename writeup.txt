@@ -37,10 +37,12 @@ Task 4 (interaction prediction with timestamp).
 I trained a BPR model on the binary interaction matrix and added a time-aware pairwise ranker.
 For each candidate pair I computed the BPR affinity, global and local popularity around the
 interaction time, item age, gaps to the nearest before/after interaction, item rating
-statistics, and first-order Markov features from the user's last five history items (log
-transition count from the last item, transition probability, and recent sum/max). A logistic
+statistics, and bidirectional Markov features from up to five items before and after the
+interaction time: backward transition probability, forward candidate-to-next transition
+probability, two-sided and reverse transition evidence, and candidate out-degree. Since the
+timestamp is a random holdout, interactions after t are legitimate context. A logistic
 regression on positive-minus-negative feature differences was trained on five disjoint 2% folds,
-each scored with the other 98% as history. Validation accuracy was 0.9249 (baseline
+each scored with the other 98% as history. Validation accuracy was 0.9266 (baseline
 0.8036/0.8007).
 
 Task 5 (next-item interaction).
