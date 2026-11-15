@@ -341,9 +341,27 @@ Task 5 follow-up experiments:
 - The negative popularity weight is deliberate: the test negative is popularity-weighted, so
   subtracting a small popularity term favors the less-popular positive item.
 
+Sequence-aware follow-up (not yet integrated):
+
+- Item2vec on user sequences: skip-gram embeddings (128d, window 10, 3 epochs), user vector =
+  decayed mean of the last 5 item embeddings. Best validation **0.7714** alone; adding it to the
+  BPR blend gave **no gain** at any weight. Rejected.
+- SASRec: 2 transformer layers, 64d, max length 50, causal self-attention, right-padded
+  sequences, next-item BCE with popularity-weighted unseen negatives. Trained on the last five
+  targets of each user's history; validation uses the final held-out item.
+- SASRec alone / blend validation by negative count: 4 -> 0.7761 / 0.8923; 16 -> 0.8169 /
+  0.8956; 32 -> 0.8296 / 0.8970; 64 -> 0.8289 / 0.8973. The 64-negative run is not worth it:
+  it took 1,423s to sample negatives versus about 1s for 32, for only +0.0003.
+- The 32-negative SASRec blend is the current best Task 5 validation result: **0.8970**, about
+  +0.0086 over the integrated 0.8884. It also improved a second negative sample (seed 1234) from
+  0.8895 to 0.8925 at 4 negatives, so the signal is not split-specific.
+- Integration pending: add the 32-negative SASRec training to the notebook, blend at weight
+  around 0.4, then refit on all training rows for the test predictions. Current prediction files
+  are unchanged until that rerun.
+
 Dead ends: second-order Markov (0.5208, 4.3% coverage); conditional "use Markov when a transition
 exists" (0.8642, worse than BPR because BPR is stronger even on covered rows, 0.9137 vs 0.8731);
-recent-20 BPR alone (0.8505); positive popularity weights hurt; item-item last-20 on top of the
+recent-20 BPR alone (0.8505); positive popularity weights hurt; item2vec and item-item last-20 on top of the
 blend (+0.0003, noise). A single 384/300 BPR blended with the same recent/Markov parts scores
 0.8834, below the 128/200 3-seed ensemble, so the ensemble is the better use of compute.
 
