@@ -181,6 +181,19 @@ main gain; before / after alone adds less. Integrated into the notebook: Task 3 
 regenerated with the full time-aware kNN block. Final validation on seed 67 is **0.8739 MSE /
 0.9348 RMSE** (seed 1234: 0.8753 / 0.9356; seed 999: 0.8715 / 0.9335).
 
+### Task 3 follow-up experiments (2026-11-14; did not work)
+
+1. Hard 30/90-day kNN windows added to the time-aware block: 0.874379 MSE / 0.9351 RMSE vs
+   0.873852 / 0.9348 for the current block. No gain; the exponential decay features already
+   cover the same signal.
+2. kNN on the residual of a time+distribution base model (instead of the static bias residual):
+   the base model itself scored 0.9459 RMSE, and the residual model was worse at 0.9002 MSE /
+   0.9488 RMSE. The simple version is a dead end. A nested variant using the current
+   feature-stack OOF predictions as the base is possible but much heavier.
+
+Conclusion: keep time-aware kNN on bias residuals. The next reasonable Task 3 experiment is a
+cross-fitted residual SVD/FM feature, or move effort to Task 4.
+
 ## Task 2: interaction prediction (validation accuracy)
 
 The key was getting the validation construction right. The real test pairs have a mean item
@@ -407,19 +420,17 @@ Dead ends:
 
 1. Stacking on out-of-fold predictions (ridge or NNLS over bias, residual MF, item-item kNN).
    The kNN model is already additive on top of the bias, so gains here are likely small.
-2. Task 3: build kNN on the residual of the time-aware model rather than the static bias
-   residual. The time-aware kNN block is already integrated; this is the next variant.
-3. Task 3: temporal support features, e.g. how many of the item's neighbours the user rated in
-   the last 30 / 90 days, and the mean neighbour residual in those windows.
-4. Task 3: cross-fitted residual SVD / FM feature. Lower priority than time-aware kNN because
-   residual SVD alone did not beat the bias in the earlier experiments.
-5. Task 3: per-user scaling (`alpha_u`) on top of additive biases, or an ordinal/multiclass
+2. Task 3: cross-fitted residual SVD / FM feature. Residual SVD alone did not beat the bias, so
+   this is a low-priority feature attempt.
+3. Task 3: nested kNN on the residual of the current feature-stack OOF predictions. The simple
+   time+distribution base failed, but the full feature-stack base is stronger and untested.
+4. Task 3: per-user scaling (`alpha_u`) on top of additive biases, or an ordinal/multiclass
    model over ratings 0-5 with expectation decoding.
-6. Significance-weighted item-item similarity (`sim * n_ij / (n_ij + beta)`) instead of plain
+5. Significance-weighted item-item similarity (`sim * n_ij / (n_ij + beta)`) instead of plain
    cosine; worth one test if task 1 is revisited.
-7. FM: the best first use is a field-aware FM ranker for Task 4 with user, item, time-bucket,
+6. FM: the best first use is a field-aware FM ranker for Task 4 with user, item, time-bucket,
    popularity and activity fields. For Task 3, only consider FM as a cross-fitted extra feature
-   after the time-aware kNN experiments.
+   after the current kNN stack plateaus.
 
 ## Metric ambiguity
 
