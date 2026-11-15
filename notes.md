@@ -234,6 +234,19 @@ so the shared split change applies to both.
 - Blending BPR with popularity / item-item: hurts at every weight tried.
 - BPR with lower regularization (0.003/0.001) or higher learning rate (0.1): worse.
 - BPR factors beyond 384 / epochs beyond 300: flat (0.932-0.933).
+- LightGCN (2026-11-15): 2-layer / 64d PyTorch sparse LightGCN, full-graph propagation
+  per mini-batch, BPR loss, popularity-weighted unseen negatives. Validation after 12 epochs
+  was only 0.763 (best epoch 5), far below BPR 0.933. The graph propagation is the bottleneck on
+  CPU: one 32k-pair step took ~1.1-1.4s, so 12 epochs was ~8 minutes and the validation curve had
+  already plateaued. Not competitive within the compute budget.
+- Propagating the already-trained 384-factor BPR embeddings through the normalized graph without
+  training also hurts: layer 1 0.881, layer 2 0.850, layer 3 0.796 vs BPR 0.933. Fine-tuning
+  from BPR with two learnable layer weights initialized at 0 did not help either: 0.9333 ->
+  0.9326 / 0.9322 / 0.9315 after 1/2/3 epochs. The graph-smoothed representation is not aligned
+  with the BPR objective on this dataset.
+- Conclusion for Task 2: BPR remains the strongest practical model; do not re-run LightGCN
+  without a GPU or a sampled-subgraph implementation. EASE/MultVAE are the remaining plausible
+  new model classes, but both are expensive at 51k items.
 
 ## Task 4: interaction prediction with timestamp (validation accuracy)
 
