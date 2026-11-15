@@ -246,9 +246,9 @@ size-biased 952; 95% of pairs have both items unseen). So the timestamp is real 
 |---|---|
 | Popularity | 0.520 |
 | BPR 5 factors (baseline recipe) | 0.811 |
-| BPR 384 factors, 300 epochs | 0.8817 |
+| BPR 384 factors, 300 epochs | 0.8818 |
 | BPR + local-popularity blend | 0.893 |
-| **Time-aware pairwise ranker** | **0.9266** |
+| **Time-aware pairwise ranker** | **0.9274** |
 
 The baseline BPR scores 0.811 on this split vs the leaderboard 0.8036/0.8007, so the split is
 well calibrated.
@@ -266,13 +266,15 @@ Features (computed from a history frame, per candidate item at time `t`):
   transition count/probability, forward candidate-to-next count/probability, two-sided and
   reverse transition evidence, and candidate out-degree. Interactions after `t` are legitimate
   because the timestamp is a random holdout.
+- time-decayed backward/forward transition counts with 30/90/365-day kernels, so items closer
+  to `t` contribute more.
 
 Training set: five disjoint 2% folds of `fit4`. For each fold the other 98% is the history;
 the fold's interactions are positives, each paired with a popularity-weighted unseen item.
 BPR is refit on each history (5 models). The ranker is a logistic regression
 (`fit_intercept=False`, `C=2.0`, scale-only standardisation) on positive-minus-negative
 feature differences, trained with both orientations. At prediction time the BPR feature is the
-average of the five fold models, matching the training distribution. Validation **0.9266**.
+average of the five fold models, matching the training distribution. Validation **0.9274**.
 
 Time-local popularity alone: +/-45d 0.7425, exponential `tau=7d` 0.7521, normalised +/-30d
 log-ratio 0.7523. Item-item CF with a time kernel: 0.616 (all history) -> 0.740 (`tau=7d`), but
@@ -286,9 +288,13 @@ Task 4 follow-up experiments:
   next-five recent sums/max, two-sided (previous + next) evidence, reverse transitions, and
   candidate out-degree. Seed 67: 0.9246 -> 0.9270; seed 1234: 0.9257 -> 0.9275. The gain is
   concentrated in forward transition probability and candidate out-degree; reverse features add
-  little. Integrated; notebook **0.9266** (BPR 0.8817).
+  little. Integrated; combined with time-decay, notebook **0.9274** (BPR 0.8818).
+- Time-decayed transition counts: weighted the previous/forward counts by 30/90/365-day
+  exponential kernels. Seed 67: 0.9270 -> 0.9279; seed 1234: 0.9275 -> 0.9279. Truly global
+  windowed transition counts (events near `t` across all users) hurt, 0.9265, so only user-gap
+  decay was kept.
 - Markov transition features: 0.9215 -> 0.9232 on seed 67 and 0.9217 -> 0.9252 on seed 1234.
-  Integrated; the final notebook scores **0.9266** with BPR 0.8817.
+  Integrated; the final notebook scores **0.9274** with BPR 0.8818.
 - Item-item similarity to the user's recent items hurt on its own; all temporal features together
   scored 0.9216. XGBoost on the ranker features was worse (0.9204).
 - Recent-window BPR on each user's last 10 / 20 / 50 interactions (128 factors, 200 epochs):

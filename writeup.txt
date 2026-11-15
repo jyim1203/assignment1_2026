@@ -39,10 +39,11 @@ For each candidate pair I computed the BPR affinity, global and local popularity
 interaction time, item age, gaps to the nearest before/after interaction, item rating
 statistics, and bidirectional Markov features from up to five items before and after the
 interaction time: backward transition probability, forward candidate-to-next transition
-probability, two-sided and reverse transition evidence, and candidate out-degree. Since the
-timestamp is a random holdout, interactions after t are legitimate context. A logistic
+probability, two-sided and reverse transition evidence, and candidate out-degree. The backward and forward
+counts are also time-decayed with 30/90/365-day kernels so nearby behavior gets more weight.
+Since the timestamp is a random holdout, interactions after t are legitimate context. A logistic
 regression on positive-minus-negative feature differences was trained on five disjoint 2% folds,
-each scored with the other 98% as history. Validation accuracy was 0.9266 (baseline
+each scored with the other 98% as history. Validation accuracy was 0.9274 (baseline
 0.8036/0.8007).
 
 Task 5 (next-item interaction).

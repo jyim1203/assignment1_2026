@@ -1276,7 +1276,7 @@ check_output(3)
 # differences learns the weights. At prediction time the BPR feature is the average of the five
 # fold models.
 # 
-# Validation accuracy: **0.9266** (time-blind 384-factor BPR: 0.8817). The final model is
+# Validation accuracy: **0.9274** (time-blind 384-factor BPR: 0.8818). The final model is
 # written to `predictions/task_4_predictions.csv`.
 # 
 
@@ -1309,6 +1309,12 @@ MARKOV_COLS = ["markov_prev_log", "markov_prev_prob",
                "markov_both_log", "markov_both_min", "markov_both_max",
                "markov_rev_last_log", "markov_rev_last_prob",
                "markov_out_log"]
+DECAY_TAUS = (30, 90, 365)
+DECAY_COLS = []
+for _tau in DECAY_TAUS:
+    DECAY_COLS += [f"decay_prev_sum_{_tau}", f"decay_prev_max_{_tau}",
+                   f"decay_prev_prob_{_tau}", f"decay_fwd_sum_{_tau}",
+                   f"decay_fwd_max_{_tau}", f"decay_fwd_prob_{_tau}"]
 
 
 def bpr_score(model, u_idx, i_idx, users, items):
@@ -1484,6 +1490,50 @@ def markov_bidir_diff(pos_items, neg_items, users, ts, seq, pair, out):
     return out_arr
 
 
+
+
+def markov_decay_features(cand, user, t, seq, pair, out):
+    '''Recency-weighted backward/forward transition counts around t.'''
+    ts, items = seq.get(user, (None, None))
+    if ts is None:
+        return [0.0] * len(DECAY_COLS)
+    k = int(np.searchsorted(ts, t, side="left"))
+    prev_items = items[max(0, k - 5):k]
+    prev_ts = ts[max(0, k - 5):k]
+    next_items = items[k:k + 5]
+    next_ts = ts[k:k + 5]
+    pc = np.array([pair.get((it, cand), 0) for it in prev_items], dtype=float)
+    fc = np.array([pair.get((cand, it), 0) for it in next_items], dtype=float)
+    po = np.array([out.get(it, 0) for it in prev_items], dtype=float)
+    out_c = out.get(cand, 0)
+    pgap = np.maximum(0.0, t - prev_ts).astype(float) if len(prev_ts) else np.array([])
+    fgap = np.maximum(0.0, next_ts - t).astype(float) if len(next_ts) else np.array([])
+    feats = []
+    for tau in DECAY_TAUS:
+        wp = np.exp(-pgap / (tau * DAY)) if len(pgap) else np.array([])
+        wf = np.exp(-fgap / (tau * DAY)) if len(fgap) else np.array([])
+        psum = float((pc * wp).sum())
+        pmax = float((pc * wp).max()) if len(pc) else 0.0
+        pprob = float(((pc / (po + 1.0)) * wp).sum()) if len(pc) else 0.0
+        fsum = float((fc * wf).sum())
+        fmax = float((fc * wf).max()) if len(fc) else 0.0
+        fprob = float(((fc / (out_c + 1.0)) * wf).sum()) if len(fc) else 0.0
+        feats += [np.log1p(psum), np.log1p(pmax), pprob,
+                  np.log1p(fsum), np.log1p(fmax), fprob]
+    return feats
+
+
+def markov_decay_diff(pos_items, neg_items, users, ts, seq, pair, out):
+    out_arr = np.empty((len(pos_items), len(DECAY_COLS)))
+    for n in range(len(pos_items)):
+        t = int(ts[n])
+        u = users[n]
+        fp = markov_decay_features(pos_items[n], u, t, seq, pair, out)
+        fn = markov_decay_features(neg_items[n], u, t, seq, pair, out)
+        out_arr[n] = np.asarray(fp) - np.asarray(fn)
+    return out_arr
+
+
 # Five disjoint 2% folds; each pair is scored by a model that never saw its fold.
 rng4 = np.random.default_rng(SEED)
 perm4 = rng4.permutation(len(fit4))
@@ -1525,7 +1575,10 @@ for k, idx in enumerate(folds4):
     d_markov = markov_bidir_diff(pos["item"].to_numpy(), neg, pos["user"].to_numpy(),
                            pos["timestamp"].to_numpy(dtype=np.int64),
                            seq_m, pair_m, out_m)
-    D4_parts.append(np.column_stack([d_bpr, d_time, d_markov]))
+    d_decay = markov_decay_diff(pos["item"].to_numpy(), neg, pos["user"].to_numpy(),
+                                pos["timestamp"].to_numpy(dtype=np.int64),
+                                seq_m, pair_m, out_m)
+    D4_parts.append(np.column_stack([d_bpr, d_time, d_markov, d_decay]))
     print(f"  fold {k}: {len(pos):,} pairs ({time.time() - t0:.0f}s)", flush=True)
 
 D4 = np.nan_to_num(np.vstack(D4_parts), nan=0.0, posinf=0.0, neginf=0.0)
@@ -1534,7 +1587,7 @@ ranker4 = LogisticRegression(max_iter=5000, C=2.0, fit_intercept=False)
 ranker4.fit(scaler4.transform(np.vstack([D4, -D4])),
             np.concatenate([np.ones(len(D4)), np.zeros(len(D4))]))
 print("ranker coefficients:",
-      dict(zip(["bpr"] + FEATS4 + MARKOV_COLS, ranker4.coef_[0].round(3))))
+      dict(zip(["bpr"] + FEATS4 + MARKOV_COLS + DECAY_COLS, ranker4.coef_[0].round(3))))
 
 # ---- validation -----------------------------------------------------------
 tab4 = build_item_tables(fit4)
@@ -1549,7 +1602,12 @@ d_markov_val4 = markov_bidir_diff(val4["item1"].to_numpy(), val4["item2"].to_num
                             val4["user"].to_numpy(),
                             val4["timestamp"].to_numpy(dtype=np.int64),
                             seq_val4, pair_val4, out_val4)
-D_val4 = np.nan_to_num(np.column_stack([d_bpr_val4, F1_val4 - F2_val4, d_markov_val4]),
+d_decay_val4 = markov_decay_diff(val4["item1"].to_numpy(), val4["item2"].to_numpy(),
+                                 val4["user"].to_numpy(),
+                                 val4["timestamp"].to_numpy(dtype=np.int64),
+                                 seq_val4, pair_val4, out_val4)
+D_val4 = np.nan_to_num(np.column_stack([d_bpr_val4, F1_val4 - F2_val4,
+                                         d_markov_val4, d_decay_val4]),
                        nan=0.0, posinf=0.0, neginf=0.0)
 
 score_val4 = ranker4.decision_function(scaler4.transform(D_val4))
@@ -1578,7 +1636,12 @@ d_markov_test4 = markov_bidir_diff(TEST[4]["item1"].to_numpy(), TEST[4]["item2"]
                              TEST[4]["user"].to_numpy(),
                              TEST[4]["timestamp"].to_numpy(dtype=np.int64),
                              seq_full4, pair_full4, out_full4)
-D_test4 = np.nan_to_num(np.column_stack([d_bpr_test4, F1_test4 - F2_test4, d_markov_test4]),
+d_decay_test4 = markov_decay_diff(TEST[4]["item1"].to_numpy(), TEST[4]["item2"].to_numpy(),
+                                  TEST[4]["user"].to_numpy(),
+                                  TEST[4]["timestamp"].to_numpy(dtype=np.int64),
+                                  seq_full4, pair_full4, out_full4)
+D_test4 = np.nan_to_num(np.column_stack([d_bpr_test4, F1_test4 - F2_test4,
+                                         d_markov_test4, d_decay_test4]),
                         nan=0.0, posinf=0.0, neginf=0.0)
 
 score4 = ranker4.decision_function(scaler4.transform(D_test4))
